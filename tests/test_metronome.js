@@ -9,7 +9,7 @@ const assert = require('node:assert');
 const M = require('../src/metronome.js');
 
 const SEG_44_120 = { startTime: 0, endTime: 8, bpm: 120, beatsPerBar: 4, beatUnit: 4, barDur: 2 };
-const SEG_68_120 = { startTime: 0, endTime: 8, bpm: 120, beatsPerBar: 6, beatUnit: 8, barDur: 3 };
+const SEG_68_120 = { startTime: 0, endTime: 8, bpm: 120, beatsPerBar: 6, beatUnit: 8, barDur: 1.5 };
 
 test('clickInterval: 音符单位换算（4/4 与 6/8）', () => {
   // 4/4 @120：一拍=0.5s；四分音符一拍一点；八分音符每 0.25s 一点
@@ -17,9 +17,9 @@ test('clickInterval: 音符单位换算（4/4 与 6/8）', () => {
   assert.equal(M.clickInterval(SEG_44_120, 8), 0.25);
   assert.equal(M.clickInterval(SEG_44_120, 2), 1.0);
   assert.equal(M.clickInterval(SEG_44_120, 16), 0.125);
-  // 6/8 @120：一拍（八分）=0.5s；noteUnit=8 一拍一点；noteUnit=4 每 1s 一点
-  assert.equal(M.clickInterval(SEG_68_120, 8), 0.5);
-  assert.equal(M.clickInterval(SEG_68_120, 4), 1.0);
+  // 6/8 的四分音符仍为 0.5 秒。
+  assert.equal(M.clickInterval(SEG_68_120, 8), 0.25);
+  assert.equal(M.clickInterval(SEG_68_120, 4), 0.5);
 });
 
 test('noteUnitDefault: 默认取拍号分母（4/4→4，6/8→8），显式值优先', () => {

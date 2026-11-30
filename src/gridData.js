@@ -49,8 +49,21 @@
       return segs.length ? segs[segs.length - 1] : null;
     };
 
+    const beats = [], cellEdges = [];
+    function append(list, t) {
+      if (!list.length || list[list.length - 1].timeSec !== t) list.push({ index: list.length + 1, timeSec: t });
+    }
     const bars = grid.bars.map((b, i) => {
       const seg = segAt(b.startTime);
+      if (seg && seg.beatDur > 0) {
+        const eps = 8 * Number.EPSILON * Math.max(1, Math.abs(b.endTime));
+        for (let k = 0; k <= seg.beatsPerBar; k++) {
+          const t = b.startTime + k * seg.beatDur;
+          if (t > b.endTime + eps) break;
+          append(beats, Math.abs(t - b.endTime) <= eps ? b.endTime : t);
+        }
+      }
+      for (const t of b.cellEdges || []) append(cellEdges, t);
       return {
         index: i + 1,
         number: b.barNumber != null ? b.barNumber : i + 1,
@@ -59,13 +72,15 @@
         durationSec: round(b.endTime - b.startTime, 6),
         bpm: seg ? round(seg.bpm, 4) : null,
         beatsPerBar: seg ? seg.beatsPerBar : null,
+        beatUnit: seg ? seg.beatUnit || 4 : null,
+        resolution: seg ? seg.resolution : null,
       };
     });
 
-    const beats = (grid.beatTimes || []).map((t, i) => ({ index: i + 1, timeSec: round(t, 6) }));
+
 
     return {
-      format: 'tempokiri-grid-v1',
+      format: 'tempokiri-grid-v2',
       offset: round(offset, 6),
       duration: round(duration, 6),
       meta: o.meta
@@ -73,7 +88,7 @@
         : null,
       segments,
       bars,
-      beats,
+      beats, cellEdges,
     };
   }
 
@@ -81,15 +96,15 @@
   function gridDataToCSV(data) {
     if (!data) return '';
     const lines = [];
-    lines.push('# tempokiri grid export v1');
+    lines.push('# tempokiri grid export v2');
     if (data.meta && data.meta.title) lines.push('# title=' + data.meta.title);
     if (data.meta && data.meta.artist) lines.push('# artist=' + data.meta.artist);
     lines.push('# offset_sec=' + data.offset);
     lines.push('# duration_sec=' + data.duration);
     lines.push('# segments=' + data.segments.length);
-    lines.push('bar,start_sec,end_sec,duration_sec,bpm,beats_per_bar');
+    lines.push('bar,start_sec,end_sec,duration_sec,bpm,beats_per_bar,beat_unit,resolution');
     for (const b of data.bars) {
-      lines.push([b.number, b.startSec, b.endSec, b.durationSec, b.bpm, b.beatsPerBar].join(','));
+      lines.push([b.number, b.startSec, b.endSec, b.durationSec, b.bpm, b.beatsPerBar, b.beatUnit, b.resolution].join(','));
     }
     return lines.join('\n') + '\n';
   }

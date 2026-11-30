@@ -28,12 +28,12 @@
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('./musicTime.js'));
   } else {
     global.MC = global.MC || {};
-    Object.assign(global.MC, factory());
+    Object.assign(global.MC, factory(global.MC.musicTime));
   }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, function (musicTime) {
   'use strict';
 
   let nextId = 1;
@@ -55,58 +55,41 @@
     return bar ? [bar.startTime, bar.endTime] : null;
   }
 
-  /** 某小节所在段的网格分辨率（每小节格数）。 */
-  function barResolution(grid, barNumber) {
-    if (!grid || !grid.segments) return null;
-    const seg = grid.segments.find((sg) => sg.bars && sg.bars.some((b) => b.barNumber === barNumber));
-    return seg ? seg.resolution : null;
-  }
-
-  /** 某小节内第 cell 格的起止时间（格 = 网格线间区间，cell ∈ [1, resolution]）。 */
-  function barCellToTime(grid, barNumber, cell) {
-    const t = barToTime(grid, barNumber);
-    if (!t) return null;
-    const res = barResolution(grid, barNumber);
-    if (!res) return null;
-    const step = (t[1] - t[0]) / res;
-    const c = Math.min(res, Math.max(1, Math.round(cell)));
-    return [t[0] + (c - 1) * step, t[0] + c * step];
-  }
-
-  /**
-   * 时间 → 小节/格（通用：半开区间归属，含起点不含终点；超出网格返回 null）。
-   * 起点时间戳（= 格 k 区间起点）归格 k；恰好等于网格末尾（序列终点常见）归最后一格。
-   */
-  function timeToBarCell(grid, t) {
-    if (!grid || !grid.bars || !grid.bars.length) return null;
-    let bar = grid.bars.find((b) => t >= b.startTime && t < b.endTime);
-    if (!bar) {
-      // 网格末尾边界（序列终点常等于最后小节结束）→ 归属最后一格
-      const last = grid.bars[grid.bars.length - 1];
-      if (last && t >= last.startTime && t <= last.endTime + 1e-6) bar = last;
-      else return null;
-    }
-    const res = barResolution(grid, bar.barNumber);
-    if (!res) return null;
-    const step = (bar.endTime - bar.startTime) / res;
-    const cell = Math.min(res, Math.max(1, Math.floor((t - bar.startTime) / step) + 1));
-    return { bar: bar.barNumber, cell };
-  }
-
-  /**
-   * 时间 → 小节/格（终点专用：含端点归当前格，与“包含终点格”语义一致）。
-   * 终点时间戳 end_k（= 格 k 区间终点）显示回格 k，而非半开区间归属的 k+1。
-   */
-  function timeToBarCellEnd(grid, t) {
-    if (!grid || !grid.bars || !grid.bars.length) return null;
-    const bar = grid.bars.find((b) => t >= b.startTime && t <= b.endTime + 1e-6);
+  function edgesOf(grid, bar) {
     if (!bar) return null;
-    const res = barResolution(grid, bar.barNumber);
-    if (!res) return null;
-    const step = (bar.endTime - bar.startTime) / res;
-    const cell = Math.min(res, Math.max(1, Math.ceil((t - bar.startTime) / step)));
+    if (bar.cellEdges) return bar.cellEdges;
+    const seg = grid.segments && grid.segments.find(s => s.bars && s.bars.some(b => b.barNumber === bar.barNumber));
+    return seg && seg.resolution ? musicTime.cellEdges(bar.startTime, bar.endTime, seg.barDur || bar.endTime - bar.startTime, seg.resolution) : null;
+  }
+
+  /** 当前小节实际可选择的格数（包括非空的残格）。 */
+  function barResolution(grid, barNumber) {
+    const edges = edgesOf(grid, grid && grid.bars && grid.bars.find(b => b.barNumber === barNumber));
+    return edges ? edges.length - 1 : null;
+  }
+
+  function barCellToTime(grid, barNumber, cell) {
+    const edges = edgesOf(grid, grid && grid.bars && grid.bars.find(b => b.barNumber === barNumber));
+    if (!edges || !Number.isFinite(cell)) return null;
+    const c = Math.min(edges.length - 1, Math.max(1, Math.round(cell)));
+    return [edges[c - 1], edges[c]];
+  }
+
+  function locateCell(grid, t, isEnd) {
+    if (!grid || !grid.bars || !grid.bars.length || !Number.isFinite(t)) return null;
+    const bars = grid.bars;
+    if (t < bars[0].startTime || t > bars[bars.length - 1].endTime) return null;
+    const bar = bars.find(b => isEnd ? t <= b.endTime : t < b.endTime) || bars[bars.length - 1];
+    const edges = edgesOf(grid, bar);
+    if (!edges || t < bar.startTime) return null;
+    let cell = 1;
+    while (cell < edges.length - 1 && (isEnd ? t > edges[cell] : t >= edges[cell])) cell++;
     return { bar: bar.barNumber, cell };
   }
+
+  /** 区间起点在边界归右，终点在边界归左；最后一条线没有虚构的下一格。 */
+  function timeToBarCell(grid, t) { return locateCell(grid, t, false); }
+  function timeToBarCellEnd(grid, t) { return locateCell(grid, t, true); }
 
   /** 时长 ↔ 小节/格（格 ∈ [0, resolution-1]，0 格 = 整小节）。 */
   function durationToBarCell(durationSec, barDur, step) {
@@ -166,28 +149,22 @@
    */
   function syncItemTimes(item, grid) {
     if (!item || item.silent || !grid) return;
-    if (item.mode === 'bars') {
-      // 补全缺省格（旧数据/迁移）：起点格 1、终点格 = 所在小节分辨率
-      if (!item.startCell) item.startCell = 1;
-      if (!item.endCell) item.endCell = barResolution(grid, item.endBar) || 1;
-      const s = barCellToTime(grid, item.startBar, item.startCell);
-      const e = barCellToTime(grid, item.endBar, item.endCell);
-      if (s instanceof Array && e instanceof Array) {
-        item.startTime = s[0];
-        item.endTime = e[1];
+    for (const edge of ['start', 'end']) {
+      const start = edge === 'start';
+      const b = edge + 'Bar', c = edge + 'Cell', t = edge + 'Time';
+      if ((item[edge + 'Mode'] || item.mode) === 'bars') {
+        if (!item[c]) item[c] = start ? 1 : barResolution(grid, item[b]) || 1;
+        const bounds = item[c] <= barResolution(grid, item[b]) && barCellToTime(grid, item[b], item[c]);
+        item[t] = bounds ? bounds[start ? 0 : 1] : null;
       } else {
-        item.startTime = null; // 越界 → 显式失效（旧缓存不得保留）
-        item.endTime = null;
+        const pos = Number.isFinite(item[t]) && (start ? timeToBarCell : timeToBarCellEnd)(grid, item[t]);
+        item[b] = pos ? pos.bar : null;
+        item[c] = pos ? pos.cell : null;
       }
-      return;
     }
-    // time 模式：派生小节/格显示
-    const sbc = timeToBarCell(grid, item.startTime);
-    const ebc = timeToBarCellEnd(grid, item.endTime);
-    item.startBar = sbc ? sbc.bar : null;
-    item.startCell = sbc ? sbc.cell : null;
-    item.endBar = ebc ? ebc.bar : null;
-    item.endCell = ebc ? ebc.cell : null;
+    if (item.mode === 'bars' && (item.startTime == null || item.endTime == null)) {
+      item.startTime = item.endTime = null;
+    }
   }
 
   /** 网格/参数变化后重算全部非静音段的派生缓存（音乐单位段随动；时间锚定段内容不动）。 */
@@ -240,6 +217,13 @@
    */
   function itemToPart(item, sampleRate) {
     const toS = (t) => Math.round(t * sampleRate);
+    // 片段 DSP 与接缝：缺省全为 0 / 未指定（跟随全局交叉淡化）
+    const dsp = {
+      gainDb: Number(item.gainDb) || 0,
+      lowDb: Number(item.lowDb) || 0,
+      highDb: Number(item.highDb) || 0,
+    };
+    const join = item.joinMs == null ? undefined : Math.max(0, Math.round((item.joinMs / 1000) * sampleRate));
     if (item.silent) {
       const n = Math.max(0, Math.round(item.durationSec * sampleRate));
       return {
@@ -248,6 +232,10 @@
         fadeIn: Math.round((item.fadeInMs / 1000) * sampleRate),
         fadeOut: Math.round((item.fadeOutMs / 1000) * sampleRate),
         silent: true,
+        gainDb: dsp.gainDb,
+        lowDb: dsp.lowDb,
+        highDb: dsp.highDb,
+        joinSamples: join,
       };
     }
     return {
@@ -255,6 +243,10 @@
       end: toS(item.endTime),
       fadeIn: Math.round((item.fadeInMs / 1000) * sampleRate),
       fadeOut: Math.round((item.fadeOutMs / 1000) * sampleRate),
+      gainDb: dsp.gainDb,
+      lowDb: dsp.lowDb,
+      highDb: dsp.highDb,
+      joinSamples: join,
     };
   }
 
@@ -281,7 +273,19 @@
    */
   function isEmptyItem(item, duration) {
     if (item.silent) return !(item.durationSec > 0);
-    return !(item.startTime < item.endTime && item.endTime > 0 && item.startTime < duration);
+    return !Number.isFinite(item.startTime) || !Number.isFinite(item.endTime) ||
+      !(item.startTime < item.endTime && item.endTime > 0 && item.startTime < duration);
+  }
+
+  /**
+   * 导出/时间轴统一过滤：剔除空段落（反向、零时长、完全落在音频之外）。
+   * parts 与 layout.spans 必须基于同一列表生成，否则段索引会错位。
+   * @param {Array} items
+   * @param {number} duration 源音频/视频总时长（秒）
+   * @returns {Array} 保持原有顺序的有效项
+   */
+  function validItems(items, duration) {
+    return (Array.isArray(items) ? items : []).filter((it) => !isEmptyItem(it, duration));
   }
 
   /** 序列总时长（秒，不含交叉淡化重叠）。 */
@@ -318,9 +322,8 @@
     if (t1 < t0) {
       const tmp = t0; t0 = t1; t1 = tmp;
     }
-    const bars = grid.bars;
-    const n = bars.length;
-    if (n === 0) return { startBar: 1, endBar: 1 };
+    const bars = grid && grid.bars;
+    if (!bars || !bars.length || !Number.isFinite(t0) || !Number.isFinite(t1)) return null;
     // 期望：只要与 [t0, t1] 有重叠（哪怕只覆盖一点）的小节都被选中。
     // 区间交集：b.startTime < t1 && b.endTime > t0
     const sel = bars.filter((b) => b.startTime < t1 && b.endTime > t0);
@@ -329,8 +332,7 @@
     }
     // 无重叠（t0 ≈ t1 且落在小节边界上）：取包含 t0 的小节
     const bar = bars.find((b) => t0 >= b.startTime && t0 < b.endTime);
-    const num = bar ? bar.barNumber : 1;
-    return { startBar: num, endBar: num };
+    return bar && t0 === t1 ? { startBar: bar.barNumber, endBar: bar.barNumber } : null;
   }
   /**
    * Majdata 补空小节：空小节时长。
@@ -341,7 +343,9 @@
    */
   function padBarDuration(segments, fallback = 2) {
     const f0 = segments && segments[0];
-    return f0 && f0.barDur > 0 ? f0.barDur : fallback;
+    if (!f0) return fallback;
+    const sec = musicTime.barSeconds(f0.bpm, f0.beatsPerBar, f0.beatUnit);
+    return Number.isFinite(sec) ? sec : (f0.barDur > 0 ? f0.barDur : fallback);
   }
 
   return {
@@ -358,6 +362,7 @@
     itemsToParts,
     itemDuration,
     isEmptyItem,
+    validItems,
     totalDuration,
     progressMeta,
     snapRange,

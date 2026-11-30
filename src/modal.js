@@ -46,7 +46,7 @@
         <table class="seg-table">
           <thead>
             <tr>
-              <th>#</th><th>BPM</th><th>拍号</th><th>长度</th><th>网格分辨率</th><th></th><th></th>
+              <th>#</th><th>♩ BPM</th><th>拍号</th><th>长度</th><th>网格分辨率</th><th></th><th></th>
             </tr>
           </thead>
           <tbody id="segTbody"></tbody>
@@ -86,10 +86,10 @@
     const res = parseInt(r.res, 10);
     if (res > 0) seg.resolution = res;
     if (!isLast) {
-      const qty = parseFloat(r.qty);
-      if (isFinite(qty) && qty > 0) {
-        if (r.mode === 'dur') seg.durationSec = qty; // 精确时长（秒）底层
-        else seg.bars = Math.max(1, Math.round(qty)); // 小节数底层（resolveSegments 随 BPM 动态展开）
+      if (r.mode === 'dur') seg.durationSec = Number(r.qty);
+      else {
+        seg.bars = Number(r.qty);
+        if (r.cells) seg.cells = r.cells;
       }
     }
     return seg;
@@ -120,7 +120,7 @@
         </td>
         <td><input type="number" class="seg-res" min="1" step="1" value="${r.res != null ? r.res : ''}" placeholder="每小节线数" title="网格分辨率：每小节网格线数，自动识别时默认为拍号分子" /></td>
         <td><button class="btn-mini seg-auto" title="自动识别该段">识别</button>
-          <button class="btn-mini seg-tap" title="按正拍敲击 8 次，锁定 BPM 并作为识别搜索范围">👆Tap</button>
+          <button class="btn-mini seg-tap" title="${T('musicTime.tapQuarter')}">👆Tap</button>
           <span class="seg-tap-status">${r._tapTxt || ''}</span>
         </td>
         <td><button class="btn-mini del seg-del" title="删除该段">✕</button></td>`;
@@ -187,65 +187,21 @@
       });
       const lenCell = tr.querySelector('.seg-length');
       if (lenCell && !isLast) {
-        // 段长二选一（与全局语义统一）：【√】小节数（底层=小节，随 BPM 动态展开）/ 精确时长（秒）
-        const name = 'seglen' + i;
-        lenCell.innerHTML =
-          '<span class="seg-len">' +
-          '<label class="seg-len-row"><input type="radio" name="' + name + '" value="bars" ' + (r.mode !== 'dur' ? 'checked' : '') + ' /> ' + T('modal.segLenBars') +
-          ' <input type="number" class="len-bars" min="1" step="1" value="' + (r.mode !== 'dur' ? (parseFloat(r.qty) || '') : '') + '" /></label>' +
-          '<label class="seg-len-row"><input type="radio" name="' + name + '" value="dur" ' + (r.mode === 'dur' ? 'checked' : '') + ' /> ' + T('modal.segLenSec') +
-          ' <input type="number" class="len-sec" min="0.001" step="0.01" value="' + (r.mode === 'dur' ? (parseFloat(r.qty) || '') : '') + '" /></label>' +
-          '</span>';
-        const rBars = lenCell.querySelector('input[value="bars"]');
-        const rSec = lenCell.querySelector('input[value="dur"]');
-        const iBars = lenCell.querySelector('.len-bars');
-        const iSec = lenCell.querySelector('.len-sec');
-        const sync = (mode) => {
-          const st = stepOf(r);
-          if (mode === 'bars') {
-            iSec.disabled = true; iBars.disabled = false;
-            const b = parseFloat(iBars.value);
-            iSec.value = Number.isFinite(b) && b > 0 ? +(b * st.barDur).toFixed(3) : '';
-          } else {
-            iBars.disabled = true; iSec.disabled = false;
-            const s = parseFloat(iSec.value);
-            iBars.value = Number.isFinite(s) && s > 0 ? +((s / st.barDur)).toFixed(3) : '';
-          }
-        };
-        const commit = (mode) => {
-          r.mode = mode;
-          const v = parseFloat(mode === 'bars' ? iBars.value : iSec.value);
-          if (Number.isFinite(v) && v > 0) r.qty = v;
-          sync(mode);
-        };
-        rBars.addEventListener('change', () => commit('bars'));
-        rSec.addEventListener('change', () => commit('dur'));
-        iBars.addEventListener('change', () => { if (rBars.checked) commit('bars'); });
-        iSec.addEventListener('change', () => { if (rSec.checked) commit('dur'); });
-        sync(r.mode !== 'dur' ? 'bars' : 'dur');
-        r._segLen = { sync, commit };
-        r._refreshLen = () => sync(r.mode !== 'dur' ? 'bars' : 'dur');
+        const editor = MC.UnitInput.mountLength(lenCell, {
+          spec: { unit: r.mode === 'dur' ? 'sec' : 'bar', qty: r.qty == null ? NaN : Number(r.qty), cells: r.cells || 0 },
+          params: () => lengthParams(r),
+          onChange(spec) { r.mode = spec.unit === 'sec' ? 'dur' : 'bars'; r.qty = spec.qty; r.cells = spec.cells; },
+        });
+        r._refreshLen = editor.refresh;
       }
       tbody.appendChild(tr);
     });
   }
 
   /** 该段行当前参数下的小节时长与每格步长（未填 BPM 时按 120 估算）。 */
-  function stepOf(r) {
-    const bpm = parseFloat(r.bpm) || 120;
-    const beats = parseInt(r.beats, 10) || 4;
-    const unit = parseInt(r.unit, 10) || 4;
-    const res = parseInt(r.res, 10) || beats;
-    const barDur = (60 / bpm) * beats * (4 / unit);
-    return { barDur, step: barDur / res };
-  }
-
-  /** 段定义（含 bpm/拍号）下的小节时长。 */
-  function barDurOfSeg(s) {
-    const bpm = parseFloat(s.bpm) || 120;
-    const beats = s.beatsPerBar || 4;
-    const unit = s.beatUnit || 4;
-    return (60 / bpm) * beats * (4 / unit);
+  function lengthParams(r) {
+    const beats = Number(r.beats) || 4;
+    return { bpm: Number(r.bpm) || 120, beatsPerBar: beats, beatUnit: Number(r.unit) || 4, resolution: Number(r.res) || beats };
   }
 
   /** BPM 显示规范化：最多 2 位小数，去掉了无意义的 .0（160 而非 160.0）。 */
@@ -293,6 +249,16 @@
     }
   }
 
+  /** 错误对象/结果 → 展示文案：i18nKey 优先，其次原 message（Worker 或本地错误均适用）。 */
+  function errorText(err, tFn) {
+    if (!err) return '';
+    if (typeof err === 'string') return err;
+    const t = tFn || T;
+    if (err.i18nKey) return t(err.i18nKey, err.i18nParams || {});
+    if (err.error) return errorText(err.error, tFn);
+    return err.message || String(err);
+  }
+
   async function runAuto(i) {
     if (autoBusy || !autoCb) return;
     const r = rows[i];
@@ -307,7 +273,7 @@
         : null;
       const result = await autoCb(i, rowToSeg(r, i === rows.length - 1), rows.map((x, j) => rowToSeg(x, j === rows.length - 1)), range, { padBar: !!el('mPadBar').checked });
       if (result && result.error) {
-        status.textContent = result.error;
+        status.textContent = errorText(result);
         return;
       }
       if (result && result.bpm) {
@@ -343,13 +309,13 @@
       if (!isFinite(bpm) || bpm < 40 || bpm > 300) return '第 ' + (i + 1) + ' 段 BPM 需在 40–300 之间';
       // 末段为"剩余所有"，无需长度
       if (i === rows.length - 1) continue;
-      const qty = parseFloat(r.qty);
+      const qty = MC.UnitInput.lengthView({ unit: r.mode === 'dur' ? 'sec' : 'bar', qty: parseFloat(r.qty), cells: r.cells }, lengthParams(r)).sec;
       if (!isFinite(qty) || qty <= 0) return '第 ' + (i + 1) + ' 段需填写长度（小节/格或时间）';
     }
     const offset = parseFloat(el('mOffset').value);
     if (!isFinite(offset)) return '偏移需为数字（可为负）';
     // 全空小节下界：负 offset 不能超过首段一个小节长（首小节须与音频重叠）
-    const firstBar = barDurOfSeg(rows[0]);
+    const firstBar = MC.musicTime.barSeconds(Number(rows[0].bpm), rows[0].beats, rows[0].unit);
     if (isFinite(firstBar) && offset <= -firstBar) return '偏移负值不能超过一个小节长度（首小节将与音频完全无重叠）';
     return null;
   }
@@ -376,6 +342,7 @@
       unit: s.beatUnit || 4,
       mode: s.durationSec != null ? 'dur' : 'bars', // 底层 = 用户定义方式（时长秒 或 小节数）
       qty: s.durationSec != null ? s.durationSec : s.bars != null ? s.bars : null,
+      cells: s.cells || 0,
       res: s.resolution != null ? s.resolution : null,
     }));
     renderRows();
@@ -390,6 +357,7 @@
   }
 
   function init() {
+    if (typeof document === 'undefined') return; // Node 单测只取 errorText 等纯函数
     if (!overlay) overlay = buildModalDom();
     const status = el('mAutoStatus');
 
@@ -421,5 +389,5 @@
 
   init();
 
-  return { open, close };
+  return { open, close, errorText };
 });

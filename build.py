@@ -10,6 +10,7 @@ build.py — 将 Remix 工作站打包为单 HTML 文件（dist/tempokiri-workst
 与 strings.json 叶子 key 做差集——代码引用但文档缺失 → 构建失败（防漏）；
 文档存在但代码未引用 → 警告（防冗余）。
 """
+import base64
 import json
 import re
 from pathlib import Path
@@ -24,6 +25,36 @@ I18N_FILE = ROOT / "strings.json"
 SCRIPT_RE = re.compile(r'<script src="([^"]+)"></script>')
 T_CALL_RE = re.compile(r"""T\(\s*['"]([^'"]+)['"]""")
 DATA_I18N_RE = re.compile(r'data-i18n(?:-title)?="([^"]+)"')
+# 分析 Worker = 三个源文件拼一个脚本（与开发期 importScripts 的相对加载顺序一致）
+WORKER_PARTS = ("musicTime.js", "analysis.js", "autoCut.js", "analysisWorker.js")
+WORKER_PLACEHOLDER = "const ANALYSIS_WORKER_SOURCE = '__ANALYSIS_WORKER__';"
+# 导出 Worker = 音频管线依赖（顺序同 audioWorker.js 的 importScripts）+ 内嵌 lamejs
+AUDIO_WORKER_PARTS = ("musicTime.js", "analysis.js", "tracks.js", "clipDsp.js", "export.js", "loudness.js", "metadata.js", "zip.js")
+AUDIO_LAME = ROOT / "lib" / "lame.min.js"
+AUDIO_WORKER_PLACEHOLDER = "const AUDIO_WORKER_SOURCE = '__AUDIO_WORKER__';"
+# 品牌素材（页头 / favicon / apple touch）：构建时内嵌为 data URI，单文件离线可用
+ASSET_RE = re.compile(r'(src|href)="(assets/logo/[^"]+)"')
+ASSET_MIME = {
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def embed_assets(html: str) -> str:
+    """把 assets/logo 下的图片引用替换为 data URI（内容不变，零外部请求）。"""
+    def repl(match: re.Match) -> str:
+        rel = match.group(2)
+        path = ROOT / rel
+        if not path.exists():
+            raise SystemExit(f"缺失文件: {path}")
+        mime = ASSET_MIME.get(path.suffix.lower(), "application/octet-stream")
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f'{match.group(1)}="data:{mime};base64,{data}"'
+    return ASSET_RE.sub(repl, html)
 
 
 def version() -> str:
@@ -34,6 +65,35 @@ def version() -> str:
 def i18n_doc() -> dict:
     """读取文案文档（strings.json）。"""
     return json.loads(I18N_FILE.read_text(encoding="utf-8"))
+
+
+def worker_source() -> str:
+    """拼接分析 Worker 源码（analysis.js + autoCut.js + analysisWorker.js）。"""
+    parts = []
+    for name in WORKER_PARTS:
+        path = ROOT / "src" / name
+        if not path.exists():
+            raise SystemExit(f"缺失文件: {path}")
+        parts.append(path.read_text(encoding="utf-8"))
+    return "\n;\n".join(parts)
+
+
+def audio_worker_source() -> str:
+    """拼接导出 Worker 源码：依赖模块 + 内嵌 lamejs + audioWorker.js。"""
+    parts = []
+    for name in AUDIO_WORKER_PARTS:
+        path = ROOT / "src" / name
+        if not path.exists():
+            raise SystemExit(f"缺失文件: {path}")
+        parts.append(path.read_text(encoding="utf-8"))
+    if not AUDIO_LAME.exists():
+        raise SystemExit(f"缺失文件: {AUDIO_LAME}")
+    # lame.min.js 只把 lamejs 挂到 window：仅在本脚本作用域里把 window 指向全局对象，
+    # 不伪造整个 Worker 的 window（SPEC 阶段 3 约定）
+    lame = AUDIO_LAME.read_text(encoding="utf-8")
+    parts.append("(function (window) {\n" + lame + "\n})(self);")
+    parts.append((ROOT / "src" / "audioWorker.js").read_text(encoding="utf-8"))
+    return "\n;\n".join(parts)
 
 
 def collect_keys(obj: dict, prefix: str = "") -> set:
@@ -88,6 +148,11 @@ def main() -> None:
 
     out = SCRIPT_RE.sub(replace, html)
 
+    # 品牌素材内嵌（页头 logo / favicon / apple touch）：构建后不得留相对路径
+    out = embed_assets(out)
+    if "assets/logo/" in out:
+        raise SystemExit("品牌素材内嵌失败：仍存在 assets/logo 引用")
+
     # 文案完整性校验（在注入前扫描，避免注入的 key 干扰差集）
     doc = i18n_doc()
     verify_i18n(out, doc)
@@ -97,6 +162,28 @@ def main() -> None:
         "const I18N_SOURCE = '__I18N__';",
         "const I18N_SOURCE = " + json.dumps(doc, ensure_ascii=False) + ";",
     )
+
+    # 注入分析 Worker 源码（单文件离线：taskService 用 Blob URL 起 Worker，零外部请求）
+    worker_src = worker_source()
+    js_worker = json.dumps(worker_src, ensure_ascii=False).replace("</", "<\\/")
+    out = out.replace(
+        WORKER_PLACEHOLDER,
+        "const ANALYSIS_WORKER_SOURCE = " + js_worker + ";",
+    )
+    if "__ANALYSIS_WORKER__" in out:
+        raise SystemExit("Worker 源码注入失败：taskService.js 占位符缺失或格式已变")
+    print(f"内嵌分析 Worker 源码 {len(worker_src)} 字符（JSON 字面量 {len(js_worker)} 字节；{' + '.join(WORKER_PARTS)}）")
+
+    # 注入导出 Worker 源码（混音/重采样/归一化/编码/ZIP + lamejs，file:// 下零外部请求）
+    audio_worker_src = audio_worker_source()
+    js_audio_worker = json.dumps(audio_worker_src, ensure_ascii=False).replace("</", "<\\/")
+    out = out.replace(
+        AUDIO_WORKER_PLACEHOLDER,
+        "const AUDIO_WORKER_SOURCE = " + js_audio_worker + ";",
+    )
+    if "__AUDIO_WORKER__" in out:
+        raise SystemExit("导出 Worker 源码注入失败：main.js 占位符缺失或格式已变")
+    print(f"内嵌导出 Worker 源码 {len(audio_worker_src)} 字符（JSON 字面量 {len(js_audio_worker)} 字节；{' + '.join(AUDIO_WORKER_PARTS)} + lame.min.js + audioWorker.js）")
 
     # 注入 README 全文（JS 单引号字符串转义，与 footer.js 占位符一致）
     # 与版本号。json.dumps 产生双引号 JSON，不能直接嵌入单引号 JS 字符串

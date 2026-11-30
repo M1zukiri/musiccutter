@@ -109,3 +109,40 @@ test('padFrameCount: 开头痛静小节的首帧冻结帧数（Majdata 视频补
   // 极小正时长至少 1 帧
   assert.equal(V.padFrameCount(1, 40000), 1);
 });
+
+test('videoTimeline: 段时长扣掉进入接缝，与成片布局一致', () => {
+  const sr = 1000;
+  const parts = [
+    { start: 0, end: 2000 },
+    { start: 2000, end: 4000 },
+  ];
+  const layout = { totalSamples: 3970, spans: [
+    { at: 0, len: 2000, overlap: 0 },
+    { at: 1970, len: 2000, overlap: 30 },
+  ] };
+  const w = V.videoTimeline(parts, layout, sr);
+  assert.deepEqual(w.map(v => [v.atUs, v.stopUs]), [[0, 1970000], [1970000, 3970000]]);
+});
+
+test('重复片段按成片顺序保留全部帧引用，交叉淡化归进入段', () => {
+  const w = V.videoTimeline([{ start: 0, end: 2000 }, { start: 0, end: 2000 }],
+    { spans: [{ at: 0 }, { at: 1970 }] }, 1000);
+  assert.deepEqual(w.map(v => V.framePlacement(v, 500000, 40000)), [500000, 2470000]);
+  assert.equal(V.framePlacement(w[0], 1970000, 40000), null);
+  assert.equal(V.framePlacement(w[1], 0, 40000), 1970000);
+});
+
+test('倒序与非帧边界起点，切点前已显示的帧仍覆盖进入段首', () => {
+  const w = V.videoTimeline([{ start: 2010, end: 3010 }, { start: 100, end: 500 }], null, 1000);
+  assert.equal(V.framePlacement(w[0], 2000000, 40000), 0);
+  assert.equal(V.framePlacement(w[1], 120000, 40000), 1020000);
+  assert.equal(V.framePlacement(w[1], 60000, 40000), null);
+});
+
+test('videoTimeline: 段数与布局 spans 不一致时拒绝，避免接缝索引错位', () => {
+  const layout = { spans: [{ at: 0, len: 2000, overlap: 0 }] };
+  assert.throws(
+    () => V.videoTimeline([{ start: 0, end: 2000 }, { start: 2000, end: 4000 }], layout, 1000),
+    /段数不一致/
+  );
+});

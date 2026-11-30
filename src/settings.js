@@ -49,7 +49,7 @@
     theme: 'aurora',
   };
 
-  // —— 7 项设置元数据（help 文案即弹窗气泡逐字内容）——
+  // —— 高级设置字段元数据（help 文案即弹窗气泡逐字内容）——
   // control: 'select+number' 档位+数字框 | 'slider+number' 滑杆+数字框
   //          | 'select' 枚举下拉（无数字框）| 'number' 纯数字框
   // number.toStore / number.fromStore：数字框值与 store 值的换算（hop 项
@@ -69,6 +69,14 @@
         { label: T('settings.theme.presets.mono'), value: 'mono' },
       ],
       help: { range: T('settings.theme.helpRange'), recommend: T('settings.theme.helpRecommend') },
+    },
+    {
+      key: 'crossfadeMs',
+      label: T('settings.crossfade.label'),
+      desc: T('settings.crossfade.desc'),
+      control: 'number',
+      number: { min: 0, max: 1000, step: 5, unit: T('settings.crossfade.unit') },
+      help: { range: T('settings.crossfade.helpRange'), recommend: T('settings.crossfade.helpRecommend') },
     },
     {
       key: 'hop',
@@ -163,6 +171,7 @@
   // —— 纯函数：单项校验（min/maxBpm 的交叉校验在 UI 层做）——
   const RANGE = {
     hop: [64, 2048],
+    crossfadeMs: [0, 1000],
     sensitivity: [0, 1],
     minBpm: [1, 600],
     maxBpm: [1, 600],

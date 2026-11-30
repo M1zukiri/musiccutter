@@ -39,7 +39,6 @@
         normalize: !!a.normalize,
         peakDb: num(a.peakDb, -60, 0, -1),
         lufsTarget: a.lufsTarget == null || a.lufsTarget === '' ? null : num(a.lufsTarget, -40, 0, -16),
-        crossfadeMs: num(a.crossfadeMs, 0, 1000, 30),
         fadeInMs: num(a.fadeInMs, 0, 10000, 0),
         fadeOutMs: num(a.fadeOutMs, 0, 10000, 0),
         range: oneOf(a.range, ['all', 'split'], 'all'),
@@ -53,7 +52,6 @@
         resolution: oneOf(v.resolution, ['orig', '1080p', '720p', '480p'], 'orig'),
         audioBitrate: num(v.audioBitrate, 64000, 320000, 128000),
         includeAudio: v.includeAudio !== false,
-        crossfadeMs: num(v.crossfadeMs, 0, 1000, 30),
         fadeInMs: num(v.fadeInMs, 0, 10000, 0),
         fadeOutMs: num(v.fadeOutMs, 0, 10000, 0),
       };
@@ -66,7 +64,6 @@
         normalize: !!m.normalize,
         peakDb: num(m.peakDb, -60, 0, -1),
         lufsTarget: m.lufsTarget == null || m.lufsTarget === '' ? null : num(m.lufsTarget, -40, 0, -16),
-        crossfadeMs: num(m.crossfadeMs, 0, 1000, 30),
         fadeInMs: num(m.fadeInMs, 0, 10000, 0),
         fadeOutMs: num(m.fadeOutMs, 0, 10000, 0),
         padBar: !!m.padBar,

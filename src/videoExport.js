@@ -244,11 +244,36 @@
   }
 
   /**
+   * 视频输出时间轴：与音频布局同一组样本 / 接缝。每个源段贡献 end−start−overlap，
+   * 重叠部分不重复计入输出时长（音频 mix 已扣）。没有 layout 时退回旧语义（不扣）。
+   */
+  function videoTimeline(parts, layout, sampleRate) {
+    const spans = layout && Array.isArray(layout.spans) ? layout.spans : null;
+    if (spans && spans.length !== (parts || []).length) {
+      throw new Error('视频时间轴与音频布局段数不一致');
+    }
+    let cursor = 0;
+    return (parts || []).map((p, i) => {
+      const at = spans ? spans[i].at : cursor;
+      cursor = at + p.end - p.start;
+      const stop = spans && spans[i + 1] ? spans[i + 1].at : cursor;
+      return { startUs: Math.round(p.start / sampleRate * 1e6), atUs: Math.round(at / sampleRate * 1e6),
+        stopUs: Math.round(stop / sampleRate * 1e6), silent: !!p.silent };
+    });
+  }
+
+  // 帧覆盖切点时从切点开始显示。重叠区自进入段起点起归进入段。
+  function framePlacement(w, startUs, durationUs) {
+    const t = w.atUs + startUs - w.startUs;
+    return !w.silent && t < w.stopUs && t + durationUs > w.atUs ? Math.max(t, w.atUs) : null;
+  }
+
+  /**
    * 主入口：视频合成导出。
    * @param {object} opts
    * @param {File} opts.file 原视频文件
    * @param {Array} opts.parts 序列渲染 parts（样本索引）
-   * @param {Float32Array} opts.mix 合成音频（mono PCM）
+   * @param {Float32Array|Float32Array[]} opts.mix 合成音频（逐声道 PCM；单声道数组亦可）
    * @param {number} opts.mixSampleRate
    * @param {string} opts.fileName 输出文件名（不含扩展名）
    * @param {number} [opts.padStartSec=0] 开头痛静时长（秒）：视频时间轴后移并在开头冻结首帧（Majdata 补空小节）
@@ -272,17 +297,7 @@
     if (!src.samples.length) throw new Error('视频轨道为空');
     if (!src.description) throw new Error('无法获取视频解码描述（avcC），不支持该编码');
 
-    const windows = parts.map((p) => [p.start / mixSampleRate, p.end / mixSampleRate]);
-    const keepTime = (sec) => windows.some(([s, e]) => sec >= s - 0.0001 && sec < e);
-    const outTsUs = (sec) => {
-      let acc = 0;
-      for (const [s, e] of windows) {
-        if (sec < e) return padUs + Math.round((acc + Math.max(0, sec - s)) * 1e6);
-        acc += e - s;
-      }
-      return padUs + Math.round(acc * 1e6);
-    };
-
+    const windows = videoTimeline(parts, opts.layout, mixSampleRate);
     // 分辨率缩放目标与抽帧间隔（muxer 与编码器共用）
     const scale = computeVideoScale(src.width, src.height, maxWidth, maxHeight);
     const scaled = scale.w !== src.width || scale.h !== src.height;
@@ -291,17 +306,19 @@
     const frameStepUs = Math.max(1, Math.round(interval * 1e6 / srcFps)); // 输出帧时间戳间隔（微秒）
 
     // 3. mp4-muxer 输出容器
+    const mixChannels = Array.isArray(mix) ? mix : [mix];
+    const channelCount = Math.max(1, Math.min(2, mixChannels.length));
     const Mp4Muxer = window.Mp4Muxer;
     const muxer = new Mp4Muxer.Muxer({
       target: new Mp4Muxer.ArrayBufferTarget(),
       video: { codec: 'avc', width: scale.w, height: scale.h },
-      audio: mute ? undefined : { codec: 'aac', numberOfChannels: 1, sampleRate: mixSampleRate },
+      audio: mute ? undefined : { codec: 'aac', numberOfChannels: channelCount, sampleRate: mixSampleRate },
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset',
     });
 
     const audioChunks = [];
-    if (mix.length && !mute) {
+    if (mixChannels[0] && mixChannels[0].length && !mute) {
       // 试编码自检：受限环境的 AAC 编码器 flush 会失败且无法用 API 预探测，
       // 实编码 1 帧静音验证，失败立即抛出可读错误（不浪费整段编码时间）
       await probeAacEncode(mixSampleRate, audioBitrate);
@@ -314,19 +331,27 @@
       audioEncoder.configure({
         codec: AUDIO_CODEC,
         sampleRate: mixSampleRate,
-        numberOfChannels: 1,
+        numberOfChannels: channelCount,
         bitrate: audioBitrate,
       });
       const frameDur = Math.round(mixSampleRate / 44);
-      for (let i = 0; i < mix.length; i += frameDur) {
-        const n = Math.min(frameDur, mix.length - i);
+      for (let i = 0; i < mixChannels[0].length; i += frameDur) {
+        const n = Math.min(frameDur, mixChannels[0].length - i);
+        // f32-planar 期望逐声道平面依次排列
+        const planar = channelCount === 1
+          ? mixChannels[0].subarray(i, i + n)
+          : new Float32Array(n * channelCount);
+        if (channelCount === 2) {
+          planar.set(mixChannels[0].subarray(i, i + n), 0);
+          planar.set(mixChannels[1].subarray(i, i + n), n);
+        }
         const f = new AudioData({
           format: 'f32-planar',
           sampleRate: mixSampleRate,
           numberOfFrames: n,
-          numberOfChannels: 1,
+          numberOfChannels: channelCount,
           timestamp: Math.round((i / mixSampleRate) * 1e6),
-          data: mix.subarray(i, i + n),
+          data: planar,
         });
         audioEncoder.encode(f);
         f.close();
@@ -357,82 +382,80 @@
       avc: { format: 'avc' },
     });
 
-    let lastOutUs = -1;
-    let frameCount = 0;
-    const totalFrames = src.samples.length;
-    let keptFrames = 0; // keepTime 通过的帧计数（抽帧时决定是否编码）
-
-    const decoder = new VideoDecoder({
-      output: (frame) => {
-        try {
-          const sec = frame.timestamp / 1e6;
-          if (keepTime(sec)) {
-            const t = Math.max(outTsUs(sec), lastOutUs + 1);
-            lastOutUs = t;
-            let outFrame;
-            if (scaled) {
-              const ctx = ensureScaleCanvas(scale.w, scale.h);
-              ctx.drawImage(frame, 0, 0, scale.w, scale.h);
-              outFrame = new VideoFrame(scaleCanvas, { timestamp: t });
-            } else {
-              outFrame = new VideoFrame(frame, { timestamp: t });
-            }
-            if (keptFrames === 0 && padUs > 0) {
-              // 开头痛静（Majdata 补空小节）：冻结首帧，填充 pad 时长后再正常编码
-              const nPads = padFrameCount(padUs, frameStepUs);
-              const stepUs = Math.round(padUs / nPads);
-              for (let k = 0; k < nPads; k++) {
-                encVideo.encode(new VideoFrame(outFrame, { timestamp: Math.round(k * stepUs) }));
-              }
-            }
-            if (keptFrames % interval === 0) {
-              encVideo.encode(outFrame);
-              if (frameCount % 60 === 0) progress(0.05 + 0.75 * (frameCount / totalFrames));
-            }
-            outFrame.close();
-            keptFrames++;
-            frameCount++;
-          }
-          frame.close();
-        } catch (e) {
-          encError = e;
-        }
-      },
-      error: (e) => {
-        encError = new Error('视频解码失败：' + e.message);
-      },
-    });
-    decoder.configure({
-      codec: src.codec,
-      codedWidth: src.width,
-      codedHeight: src.height,
-      description: src.description,
-    });
-
-    // 分批 flush：flush() 后 VideoDecoder 要求下一个 chunk 必须是关键帧。
-    // 因此 flush 时机选在“关键帧边界”——遇到关键帧且本批已 ≥60 帧时先 flush，
-    // 下一帧恰是关键帧，无需跳过任何 delta 帧（若按固定 120 帧强制 flush，
-    // 大 GOP 视频会丢弃大量中间帧，表现为“只有关键帧、没有动画”）
-    let sinceFlush = 0;
-    for (let i = 0; i < src.samples.length; i++) {
-      const smp = src.samples[i];
-      if (smp.is_sync && sinceFlush >= 60) {
-        await decoder.flush();
-        await encVideo.flush();
-        sinceFlush = 0;
-      }
-      const chunk = new EncodedVideoChunk({
-        type: smp.is_sync ? 'key' : 'delta',
-        timestamp: Math.round((smp.cts / src.timescale) * 1e6),
-        duration: Math.round((smp.duration / src.timescale) * 1e6),
-        data: smp.data,
-      });
-      decoder.decode(chunk);
-      sinceFlush++;
+    // 成片顺序决定提交顺序；每次只解码与当前窗口相交的关键帧组。
+    const groups = [];
+    for (const [i, smp] of src.samples.entries()) {
+      if (!groups.length || smp.is_sync) groups.push({ from: i, to: i, lo: Infinity, hi: -Infinity });
+      const g = groups[groups.length - 1];
+      g.to = i + 1;
+      g.lo = Math.min(g.lo, Math.round(smp.cts / src.timescale * 1e6));
+      g.hi = Math.max(g.hi, Math.round((smp.cts + smp.duration) / src.timescale * 1e6));
     }
-    await decoder.flush();
-    await encVideo.flush();
-    if (encError) throw encError;
+    let pending = null;
+    function finishFrame(until) {
+      if (!pending) return;
+      try {
+        if (until > pending.timestamp) {
+          const f = new VideoFrame(pending, { timestamp: pending.timestamp, duration: until - pending.timestamp });
+          try { encVideo.encode(f); } finally { f.close(); }
+        }
+      } finally { pending.close(); pending = null; }
+    }
+    function put(image, t) {
+      finishFrame(t);
+      pending = new VideoFrame(image, { timestamp: t });
+    }
+    let active, count;
+    const decoder = new VideoDecoder({
+      output(frame) {
+        try {
+          const t = framePlacement(active, frame.timestamp, frame.duration || frameStepUs);
+          if (t == null || count++ % interval !== 0) return;
+          let image = frame;
+          if (scaled) {
+            ensureScaleCanvas(scale.w, scale.h).drawImage(frame, 0, 0, scale.w, scale.h);
+            image = scaleCanvas;
+          }
+          if (!pending && padUs + t > 0) put(image, 0);
+          put(image, padUs + t);
+        } catch (e) { encError = e; } finally { frame.close(); }
+      },
+      error(e) { encError = new Error('视频解码失败：' + e.message); },
+    });
+    try {
+      decoder.configure({ codec: src.codec, codedWidth: src.width, codedHeight: src.height, description: src.description });
+      for (let j = 0; j < windows.length; j++) {
+        active = windows[j]; count = 0;
+        if (active.stopUs <= active.atUs) continue;
+        if (!pending && active.silent) {
+          const ctx = ensureScaleCanvas(scale.w, scale.h);
+          ctx.fillStyle = 'black'; ctx.fillRect(0, 0, scale.w, scale.h);
+          put(scaleCanvas, 0);
+        }
+        if (!active.silent) {
+          const end = active.startUs + active.stopUs - active.atUs;
+          for (const g of groups) {
+            if (g.hi <= active.startUs || g.lo >= end) continue;
+            for (let i = g.from; i < g.to; i++) {
+              const smp = src.samples[i];
+              decoder.decode(new EncodedVideoChunk({ type: smp.is_sync ? 'key' : 'delta',
+                timestamp: Math.round(smp.cts / src.timescale * 1e6), duration: Math.round(smp.duration / src.timescale * 1e6), data: smp.data }));
+            }
+            await decoder.flush();
+            await encVideo.flush();
+            if (encError) throw encError;
+          }
+        }
+        progress(0.05 + 0.75 * (j + 1) / windows.length);
+      }
+      finishFrame(padUs + (windows.length ? windows[windows.length - 1].stopUs : 0));
+      await encVideo.flush();
+      if (encError) throw encError;
+    } finally {
+      if (pending) pending.close();
+      if (decoder.state !== 'closed') decoder.close();
+      if (encVideo.state !== 'closed') encVideo.close();
+    }
 
     // 6. mux 样本：decoderConfig 必须用编码器输出的描述（encDecoderConfig），
     // 而非源视频的 avcC——重编码后的 SPS/PPS 与源不同，混用会导致花屏
@@ -468,5 +491,5 @@
     done();
   }
 
-  return { exportVideo, supportsWebCodecs, demuxMp4, computeVideoScale, frameKeepInterval, estimateFps, probeAacEncode, aacBitrateCap, padFrameCount };
+  return { exportVideo, supportsWebCodecs, demuxMp4, computeVideoScale, frameKeepInterval, estimateFps, probeAacEncode, aacBitrateCap, padFrameCount, videoTimeline, framePlacement };
 });

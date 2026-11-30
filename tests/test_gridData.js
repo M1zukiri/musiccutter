@@ -18,7 +18,7 @@ function grid120() {
 
 test('buildGridData: 小节/拍/BPM 与偏移', () => {
   const data = G.buildGridData({ grid: grid120(), offset: 0.5, duration: 10 });
-  assert.equal(data.format, 'tempokiri-grid-v1');
+  assert.equal(data.format, 'tempokiri-grid-v2');
   assert.equal(data.offset, 0.5);
   assert.equal(data.duration, 10);
   assert.equal(data.segments.length, 1);
@@ -66,18 +66,26 @@ test('gridDataToCSV: 注释头 + 表头 + 每小节一行', () => {
   assert.ok(lines.some((l) => l === '# title=T'));
   const headerIdx = lines.findIndex((l) => l.startsWith('bar,'));
   assert.ok(headerIdx > 0, '存在表头');
-  assert.equal(lines[headerIdx], 'bar,start_sec,end_sec,duration_sec,bpm,beats_per_bar');
+  assert.equal(lines[headerIdx], 'bar,start_sec,end_sec,duration_sec,bpm,beats_per_bar,beat_unit,resolution');
   const rows = lines.slice(headerIdx + 1);
   assert.equal(rows.length, 2);
-  assert.equal(rows[0], '1,0.5,2.5,2,120,4');
+  assert.equal(rows[0], '1,0.5,2.5,2,120,4,4,4');
   assert.equal(G.gridDataToCSV(null), '');
 });
 
 test('gridDataToJSON: 可解析且含全部键', () => {
   const data = G.buildGridData({ grid: grid120(), offset: 0.5, duration: 10 });
   const obj = JSON.parse(G.gridDataToJSON(data));
-  assert.equal(obj.format, 'tempokiri-grid-v1');
+  assert.equal(obj.format, 'tempokiri-grid-v2');
   assert.ok(Array.isArray(obj.segments) && Array.isArray(obj.bars) && Array.isArray(obj.beats));
   assert.equal(obj.bars[1].number, 2);
   assert.equal(G.gridDataToJSON(null), '');
+});
+
+test('6/8 的拍点与 12 格分开导出，残缺末格不是额外一拍', () => {
+  const grid = A.buildGrid({ segments: [{ bpm: 120, beatsPerBar: 6, beatUnit: 8, resolution: 12, durationSec: 0.7 }], duration: 2 });
+  const d = JSON.parse(G.gridDataToJSON(G.buildGridData({grid, duration: 2})));
+  assert.deepEqual(d.beats.map(x => x.timeSec), [0, .25, .5]);
+  assert.deepEqual(d.cellEdges.map(x => x.timeSec), [0, .125, .25, .375, .5, .625, .7]);
+  assert.equal(G.gridDataToCSV(d).trim().split('\n').at(-1), '1,0,0.7,0.7,120,6,8,12');
 });

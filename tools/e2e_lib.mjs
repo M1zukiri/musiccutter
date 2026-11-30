@@ -6,72 +6,195 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const PORT = 9338;
+export const PORT = Number(process.env.TEMPOKIRI_CDP_PORT || 9338);
+const finiteTimeout = (value, fallback) => Number.isFinite(value) && value > 0 ? value : fallback;
+
+async function fetchCdp(url, init, opts, readBody = (response) => response.json()) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(async () => {
+        const response = await opts.fetch(url, { ...init, signal: controller.signal });
+        if (!response.ok) throw new Error('CDP HTTP 错误: ' + response.status);
+        return readBody(response);
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('CDP HTTP 超时: ' + url));
+          controller.abort();
+        }, opts.connectTimeoutMs);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+async function closeTarget(id, opts) {
+  if (!id) return;
+  try {
+    await fetchCdp(`http://127.0.0.1:${opts.port ?? PORT}/json/close/${encodeURIComponent(id)}`, {}, {
+      ...opts,
+      connectTimeoutMs: opts.closeTimeoutMs,
+    }, (response) => response.text());
+  } catch {}
+}
+
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** 下载文件名匹配：精确名，或浏览器重名去重后的「名 (1).ext」。 */
+function nameMatches(file, expected) {
+  if (file === expected) return true;
+  const dot = expected.lastIndexOf('.');
+  const stem = dot > 0 ? expected.slice(0, dot) : expected;
+  const tail = dot > 0 ? expected.slice(dot) : '';
+  const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('^' + escape(stem) + ' \\(\\d+\\)' + escape(tail) + '$').test(file);
+}
+
+/** 扫描下载目录：扩展名 + （可选）文件名匹配 + 基线时刻之后的候选，按 mtime 降序。 */
+function scanDownloads(dir, ext, beforeMtime, names) {
+  let hits = [];
+  try {
+    hits = fs.readdirSync(dir)
+      .filter((f) => f.endsWith(ext) && (!names || !names.length || names.some((n) => nameMatches(f, n))))
+      .map((f) => {
+        try { return { f, m: fs.statSync(path.join(dir, f)).mtimeMs }; }
+        catch { return null; }
+      })
+      .filter((x) => x && x.m > beforeMtime);
+  } catch { /* 目录尚未建立：下一轮重试 */ }
+  hits.sort((a, b) => b.m - a.m);
+  return hits;
+}
+
+/** 从候选中挑出已写稳的文件：间隔 80ms 两次采样大小相等，避免返回写入中的中间态。 */
+async function firstStableFile(dir, hits) {
+  for (const hit of hits) {
+    const file = path.join(dir, hit.f);
+    let size;
+    try { size = fs.statSync(file).size; } catch { continue; }
+    if (size <= 0) continue;
+    await sleep(80);
+    let size2;
+    try { size2 = fs.statSync(file).size; } catch { continue; }
+    if (size === size2) return file;
+  }
+  return null;
+}
+
 export class Cdp {
-  constructor(ws) {
+  constructor(ws, opts = {}) {
     this.ws = ws;
+    this.opts = {
+      ...opts,
+      port: opts.port ?? PORT,
+      fetch: opts.fetch ?? globalThis.fetch,
+      WebSocket: opts.WebSocket ?? globalThis.WebSocket,
+      requestTimeoutMs: finiteTimeout(opts.requestTimeoutMs, 30000),
+      connectTimeoutMs: finiteTimeout(opts.connectTimeoutMs, 10000),
+      closeTimeoutMs: finiteTimeout(opts.closeTimeoutMs, 1000),
+    };
     this.id = 0;
     this.pending = new Map();
     this.listeners = new Map();
     this.errs = []; // Runtime.exceptionThrown / Log.entryAdded(error)
-  }
-
-  static async connect() {
-    const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
-    // 关闭所有旧 page target（避免多页面状态串扰）；about:blank page target 保留一个用于复用
-    for (const t of list) {
-      if (t.type === 'page' && t.url && t.url !== 'about:blank') {
-        try {
-          const ws = new WebSocket(t.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; ws.onerror = r; });
-          ws.send(JSON.stringify({ id: 1, method: 'Target.closeTarget', params: { targetId: t.id } }));
-          setTimeout(() => { try { ws.close(); } catch (e) {} }, 300);
-        } catch (e) { /* 忽略 */ }
-      }
-    }
-    await sleep(500);
-    let page = list.find((t) => t.type === 'page' && t.url === 'about:blank');
-    if (!page) {
-      const r = await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent('about:blank')}`, { method: 'PUT' });
-      page = await r.json();
-    }
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    const c = new Cdp(ws);
-    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('WebSocket 连接失败')); });
+    this._downloads = []; // Page.downloadWillBegin 收到的建议文件名（含到达时刻）
+    this._closed = false;
+    this._ownedTargetId = null;
+    this._browserWs = null;
+    this._browserCdp = null;
+    ws.onopen = () => this._openWaiter?.resolve();
+    ws.onerror = () => { void this.close(new Error('WebSocket 连接失败')); };
+    ws.onclose = () => {
+      this._resolveSocketClose?.();
+      void this.close(new Error('WebSocket 连接断开'));
+    };
     ws.onmessage = (ev) => {
-      const m = JSON.parse(ev.data);
-      if (m.id && c.pending.has(m.id)) {
-        const { resolve, reject } = c.pending.get(m.id);
-        c.pending.delete(m.id);
-        if (m.error) reject(new Error(m.error.message));
-        else resolve(m.result);
+      if (this._closed) return;
+      let m;
+      try { m = JSON.parse(ev.data); }
+      catch { void this.close(new Error('CDP 响应不是合法 JSON')); return; }
+      if (m.id && this.pending.has(m.id)) {
+        const pending = this.pending.get(m.id);
+        if (m.error) pending.reject(new Error(m.error.message));
+        else pending.resolve(m.result);
       } else if (m.method) {
         if (m.method === 'Runtime.exceptionThrown') {
           const d = m.params.exceptionDetails;
-          c.errs.push('EXC: ' + (d?.exception?.description || d?.text || ''));
+          this.errs.push('EXC: ' + (d?.exception?.description || d?.text || ''));
         } else if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error') {
-          c.errs.push('LOG: ' + m.params.entry.text);
+          this.errs.push('LOG: ' + m.params.entry.text);
+        } else if (m.method === 'Page.downloadWillBegin') {
+          this._downloads.push({ name: m.params.suggestedFilename || '', at: Date.now() });
         }
-        for (const fn of c.listeners.get(m.method) || []) fn(m.params);
+        for (const fn of this.listeners.get(m.method) || []) fn(m.params);
       }
     };
-    // 页面内错误监听（覆盖未捕获 promise 等）
-    await c.send('Runtime.enable');
-    await c.send('Log.enable');
-    await c.send('Page.enable');
-    await c.send('DOM.enable');
-    c.on('Page.downloadWillBegin', (p) => console.log('  [DL-EVT] ' + (p.suggestedFilename || '?') + ' url=' + (p.url || '').slice(0, 40)));
-    await c.watchErrors();
-    return c;
   }
 
-  send(method, params = {}) {
+  async _waitOpen() {
+    if (this._closed) throw this._error;
+    if (this.ws.readyState === 1) return;
+    let timer;
+    try {
+      await new Promise((resolve, reject) => {
+        this._openWaiter = { resolve, reject };
+        timer = setTimeout(() => reject(new Error('WebSocket 连接超时')), this.opts.connectTimeoutMs);
+      });
+    } finally {
+      clearTimeout(timer);
+      this._openWaiter = null;
+    }
+  }
+
+  static async connect(opts = {}) {
+    const settings = {
+      ...opts,
+      fetch: opts.fetch ?? globalThis.fetch,
+      connectTimeoutMs: finiteTimeout(opts.connectTimeoutMs, 10000),
+      closeTimeoutMs: finiteTimeout(opts.closeTimeoutMs, 1000),
+    };
+    const page = await fetchCdp(`http://127.0.0.1:${opts.port ?? PORT}/json/new?${encodeURIComponent('about:blank')}`, { method: 'PUT' }, settings);
+    const Ws = opts.WebSocket ?? globalThis.WebSocket;
+    let c;
+    try {
+      c = new Cdp(new Ws(page.webSocketDebuggerUrl), opts);
+      c._ownedTargetId = page.id;
+      await c._waitOpen();
+      await c.send('Runtime.enable');
+      await c.send('Log.enable');
+      await c.send('Page.enable');
+      await c.send('DOM.enable');
+      c.on('Page.downloadWillBegin', (p) => console.log('  [DL-EVT] ' + (p.suggestedFilename || '?') + ' url=' + (p.url || '').slice(0, 40)));
+      await c.watchErrors();
+      return c;
+    } catch (error) {
+      if (c) await c.close();
+      else await closeTarget(page.id, settings);
+      throw error;
+    }
+  }
+
+  send(method, params = {}, opts = {}) {
     return new Promise((resolve, reject) => {
+      if (this._closed) { reject(this._error); return; }
+      if (this.ws.readyState !== 1) { reject(new Error('WebSocket 未连接')); return; }
+      if (opts.signal?.aborted) { reject(opts.signal.reason); return; }
       const id = ++this.id;
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const finish = (fn, value) => {
+        if (!this.pending.delete(id)) return;
+        clearTimeout(timer);
+        opts.signal?.removeEventListener('abort', abort);
+        fn(value);
+      };
+      const abort = () => finish(reject, opts.signal.reason);
+      const timer = setTimeout(() => finish(reject, new Error('CDP 请求超时: ' + method)), finiteTimeout(opts.timeoutMs, this.opts.requestTimeoutMs));
+      this.pending.set(id, {
+        resolve: (value) => finish(resolve, value),
+        reject: (error) => finish(reject, error),
+      });
+      opts.signal?.addEventListener('abort', abort, { once: true });
+      try { this.ws.send(JSON.stringify({ id, method, params })); }
+      catch (error) { finish(reject, error); }
     });
   }
 
@@ -80,20 +203,39 @@ export class Cdp {
     this.listeners.get(method).push(fn);
   }
 
-  async evalJs(expr) {
-    const r = await this.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+  async evalJs(expr, opts = {}) {
+    const r = await this.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, opts);
     if (r.exceptionDetails) throw new Error('页面表达式异常: ' + JSON.stringify(r.exceptionDetails.exception?.description || r.exceptionDetails.text));
     return r.result ? r.result.value : undefined;
   }
 
   /** 轮询页面表达式直到为真。 */
   async waitFor(expr, timeoutMs = 15000, label = expr) {
-    const t0 = Date.now();
-    while (Date.now() - t0 < timeoutMs) {
-      if (await this.evalJs(expr)) return;
-      await sleep(150);
+    const timeout = new Error('等待超时: ' + label);
+    const controller = new AbortController();
+    const duration = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 15000;
+    const deadline = performance.now() + duration;
+    let timer, pollTimer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(timeout);
+        controller.abort(timeout);
+      }, duration);
+    });
+    try {
+      while (performance.now() < deadline) {
+        if (await Promise.race([this.evalJs(expr, { signal: controller.signal }), expired])) return;
+        await Promise.race([
+          new Promise((resolve) => { pollTimer = setTimeout(resolve, Math.min(150, Math.max(0, deadline - performance.now()))); }),
+          expired,
+        ]);
+      }
+      throw timeout;
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(pollTimer);
+      controller.abort(timeout);
     }
-    throw new Error('等待超时: ' + label);
   }
 
   async navigate(url, waitReady = true) {
@@ -107,9 +249,7 @@ export class Cdp {
 
   /** 在当前 document 注入错误监听（导航后须重新注入）。 */
   async watchErrors() {
-    try {
-      await this.evalJs("window.__e2eErr=null;window.addEventListener('error',e=>{window.__e2eErr=(window.__e2eErr||'')+'|err:'+e.message});window.addEventListener('unhandledrejection',e=>{window.__e2eErr=(window.__e2eErr||'')+'|rej:'+(e.reason&&e.reason.message)});");
-    } catch (e) { /* 页面导航中忽略 */ }
+    await this.evalJs("if(!window.__e2eWatchingErrors){window.__e2eWatchingErrors=true;window.__e2eErr=null;window.addEventListener('error',e=>{window.__e2eErr=(window.__e2eErr||'')+'|err:'+e.message});window.addEventListener('unhandledrejection',e=>{window.__e2eErr=(window.__e2eErr||'')+'|rej:'+(e.reason&&e.reason.message)});}");
   }
 
   /** 通过文件选择器注入文件（等价用户打开文件）。 */
@@ -173,30 +313,69 @@ export class Cdp {
   }
 
   /** 设置下载目录（browser 级 setDownloadBehavior，连接保持打开——关闭后配置会失效）。 */
-  async prepareDownloads(dir) {
-    fs.mkdirSync(dir, { recursive: true });
-    const info = await (await fetch(`http://127.0.0.1:${PORT}/json/version`)).json();
-    const bws = new WebSocket(info.webSocketDebuggerUrl);
-    await new Promise((r, j) => { bws.onopen = r; bws.onerror = () => j(new Error('browser ws 失败')); });
-    await new Promise((resolve, reject) => {
-      bws.onmessage = (ev) => { const m = JSON.parse(ev.data); if (m.id === 1) m.error ? reject(new Error(m.error.message)) : resolve(m.result); };
-      bws.send(JSON.stringify({ id: 1, method: 'Browser.setDownloadBehavior', params: { behavior: 'allow', downloadPath: path.resolve(dir), eventsEnabled: true } }));
-    });
-    // 不关闭连接：该配置与 browser 会话绑定，关闭后失效
-    this._browserWs = bws;
+  prepareDownloads(dir) {
+    this._downloadsTask = (this._downloadsTask ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this._prepareDownloads(dir));
+    return this._downloadsTask;
   }
 
-  /** 等待目录中出现修改时间晚于 beforeMtime 的目标文件（按 mtime 判定，同名覆盖也可靠）。 */
-  async waitForDownload(dir, ext, timeoutMs = 60000, beforeMtime = 0) {
+  async _prepareDownloads(dir) {
+    if (this._closed) throw this._error;
+    fs.mkdirSync(dir, { recursive: true });
+    await this._browserCdp?.close();
+    if (this._closed) throw this._error;
+    this._browserCdp = null;
+    this._browserWs = null;
+    const info = await fetchCdp(`http://127.0.0.1:${this.opts.port}/json/version`, {}, this.opts);
+    if (this._closed) throw this._error;
+    const browser = new Cdp(new this.opts.WebSocket(info.webSocketDebuggerUrl), this.opts);
+    this._browserCdp = browser;
+    this._browserWs = browser.ws;
+    try {
+      await browser._waitOpen();
+      await browser.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: path.resolve(dir), eventsEnabled: true });
+    } catch (error) {
+      await browser.close();
+      if (this._browserCdp === browser) {
+        this._browserCdp = null;
+        this._browserWs = null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * 等待目录中出现本次下载的目标文件。
+   * 文件名优先取 beforeMtime 之后 Page.downloadWillBegin 给出的建议名（同名覆盖也可靠），
+   * 未收到事件时按扩展名回退；大小需间隔 ~80ms 两次采样相等，避免返回写入中的中间态。
+   * @param {string} dir 下载目录
+   * @param {string} ext 扩展名（含点）
+   * @param {number} [timeoutMs]
+   * @param {number} [beforeMtime] 基线时刻（ms），早于它的陈旧文件不算本次下载
+   * @param {string|string[]} [expectedName] 显式期望文件名（测试用；生产由下载事件给出）
+   */
+  async waitForDownload(dir, ext, timeoutMs = 60000, beforeMtime = 0, expectedName = null) {
     const t0 = Date.now();
+    const names = expectedName
+      ? [].concat(expectedName)
+      : this._downloads.filter((d) => d.at >= beforeMtime && d.name.endsWith(ext)).map((d) => d.name);
     while (Date.now() - t0 < timeoutMs) {
-      const hits = fs.readdirSync(dir)
-        .filter((f) => f.endsWith(ext))
-        .map((f) => ({ f, m: fs.statSync(path.join(dir, f)).mtimeMs }))
-        .filter((x) => x.m > beforeMtime);
-      if (hits.length) {
-        hits.sort((a, b) => a.m - b.m);
-        return path.join(dir, hits[hits.length - 1].f);
+      const passes = names.length ? [true, false] : [false];
+      for (const strict of passes) {
+        const hits = scanDownloads(dir, ext, beforeMtime, strict ? names : null);
+        if (strict && hits.length) {
+          // 有名字候选就只等它写完：本轮不进兜底趟，否则并发写入时会被同目录其它文件抢走
+          const file = await firstStableFile(dir, hits);
+          if (file) return file;
+          break;
+        }
+        const file = await firstStableFile(dir, hits);
+        if (file) {
+          // 落到兜底通道说明下载事件给的名字与落盘名不一致（浏览器改名），留痕便于发现
+          if (!strict) this._downloadNameFallback = (this._downloadNameFallback || 0) + 1;
+          return file;
+        }
       }
       await sleep(300);
     }
@@ -204,9 +383,39 @@ export class Cdp {
   }
 
   pageErrs() {
-    return this.evalJs('window.__e2eErr || null').then((pageErr) => pageErr ? [...this.errs, 'PAGE:' + pageErr] : [...this.errs]).catch(() => [...this.errs]);
+    return this.evalJs('window.__e2eErr || null').then((pageErr) => pageErr ? [...this.errs, 'PAGE:' + pageErr] : [...this.errs]);
   }
-  close() { try { this.ws.close(); } catch (e) {} }
+
+  close(error = new Error('CDP 连接已关闭')) {
+    if (this._closePromise) return this._closePromise;
+    this._closed = true;
+    this._error = error;
+    this._openWaiter?.reject(error);
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.listeners.clear();
+    const browser = this._browserCdp;
+    const targetId = this._ownedTargetId;
+    this._ownedTargetId = null;
+    this._browserCdp = null;
+    this._browserWs = null;
+    let timer;
+    const socketClosed = new Promise((resolve) => {
+      this._resolveSocketClose = resolve;
+      timer = setTimeout(() => {
+        try { this.ws.terminate?.(); } catch {}
+        resolve();
+      }, this.opts.closeTimeoutMs);
+    });
+    this._closePromise = Promise.all([socketClosed, browser?.close(), closeTarget(targetId, this.opts)]).then(() => {
+      clearTimeout(timer);
+      this._resolveSocketClose = null;
+    });
+    try {
+      this.ws.close();
+      if (this.ws.readyState === 3) this._resolveSocketClose?.();
+    } catch { this._resolveSocketClose?.(); }
+    return this._closePromise;
+  }
 }
 
 // ---------- 产物校验 ----------

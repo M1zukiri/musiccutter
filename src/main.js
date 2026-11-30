@@ -14,7 +14,9 @@
     file: null,
     kind: 'audio', // audio | video
     pcm: null, // 分析用 mono（22050）
-    rawMono: null, // 原始采样率 mono（导出用）
+    rawMono: null, // 原始采样率 mono（导出用；单轨旧路径）
+    tracks: [], // 多轨：[{id,name,kind,channels,sampleRate,duration,gainDb,muted,solo}]，第一条为主轨
+    downmixed: false, // 最近一次解码是否因采集降级为单声道（必须可见提示）
     audioBuffer: null, // 试听用
     sampleRate: 0, // 文件原始采样率（未加载文件前无意义，勿写成 22050——那是 state.pcm 的分析率）
     duration: 0,
@@ -46,6 +48,8 @@
   const videoWrap = $('videoWrap');
   const videoResizer = $('videoResizer');
   const statusBar = $('statusBar');
+  const trackPanelEl = $('trackPanel');
+  const stemInput = $('stemInput');
   const seqList = $('seqList');
   const seqInfo = $('seqInfo');
   const btnOpenFile = $('btnOpenFile');
@@ -77,6 +81,9 @@
   const seqProgressKnob = $('seqProgressKnob');
   const seqProgressTime = $('seqProgressTime');
   const seqProgressTip = $('seqProgressTip');
+  const sourceRulerTicks = document.querySelector('#sourceRuler .rail-ticks');
+  const mixRulerTicks = document.querySelector('.mix-ruler .rail-ticks');
+  const mixEditorHost = $('mixEditor');
 
   // UMD 模块将导出铺平到 MC 命名空间（MC.analyze、MC.encodeWav 等）
   const mod = MC;
@@ -89,6 +96,33 @@
   const exp = MC;
   const ui = MC;
   const loudness = MC;
+
+  // ---------- 后台分析任务（阶段 3a：Worker 通道 + 过期防护） ----------
+  // 文件代次：切文件/重新导入自增；代次不符的分析回复一律丢弃
+  let fileGeneration = 1;
+  /** 同步回退：仅 Worker 基础设施不可用/初始化失败时，按同一快照在主线程算一次。 */
+  function runAnalysisFallback(kind, payload) {
+    if (kind === 'autocut') return MC.autoCut.buildPlan(payload.pcm, payload.opts);
+    return analysis.analyze(payload.pcm, payload.opts);
+  }
+  const tasks = MC.taskService.createService({ runFallback: runAnalysisFallback });
+  mod.analysisTasks = tasks; // 任务统计（Worker 路径/回退次数）供端到端校验读取
+
+  // ---------- 音频导出任务（阶段 3b：混音/重采样/归一化/编码/ZIP 进 Worker） ----------
+  // 打包产物内嵌导出 Worker 源码；开发页退回 src/audioWorker.js
+  const AUDIO_WORKER_SOURCE = '__AUDIO_WORKER__';
+  /** 同步回退：仅 Worker 基础设施不可用/初始化失败时，按同一快照在主线程算一次。 */
+  function runExportFallback(kind, payload) {
+    if (kind !== 'export') throw new Error('未知导出任务类型：' + kind);
+    return MC.audioWorker.runExport(payload);
+  }
+  const exportTasks = MC.taskService.createService({
+    workerSource: AUDIO_WORKER_SOURCE,
+    devWorkerUrl: 'src/audioWorker.js',
+    runFallback: runExportFallback,
+  });
+  mod.exportTasks = exportTasks; // 任务统计（Worker 路径/回退次数）供端到端校验读取
+  mod.exportWorkerSource = AUDIO_WORKER_SOURCE;
 
   // ---------- 状态辅助 ----------
   function showHint(msg) {
@@ -106,32 +140,57 @@
     const cut = waveLegend.querySelector('.lg-cut');
     if (cut) cut.hidden = !state.cutPoints || !state.cutPoints.length;
   }
-  // ---------- 撤销栈（序列编辑 + 网格应用；快捷栏微调不入栈防刷屏） ----------
+  // ---------- 撤销/重做栈（序列编辑 + 网格应用；快捷栏微调不入栈防刷屏） ----------
   const UNDO_MAX = 20;
   const undoStack = [];
-  function pushUndo() {
-    undoStack.push({
+  const redoStack = [];
+  function snapshotState() {
+    return {
       seq: JSON.parse(JSON.stringify(state.sequence)),
       grid: state.grid ? { segments: JSON.parse(JSON.stringify(state.segments)), offset: state.offset } : null,
-    });
-    if (undoStack.length > UNDO_MAX) undoStack.shift();
+    };
   }
-  function doUndo() {
-    const snap = undoStack.pop();
-    if (!snap) return;
+  function restoreSnapshot(snap) {
     state.sequence = snap.seq;
     if (snap.grid) {
       state.segments = snap.grid.segments;
       state.offset = snap.grid.offset;
       try {
-        state.grid = analysis.buildGrid({ segments: analysis.resolveSegments(state.segments, state.duration), offset: state.offset, duration: state.duration });
+        state.grid = analysis.buildGrid({ segments: analysis.resolveSegments(state.segments, state.duration, state.offset), offset: state.offset, duration: state.duration });
       } catch (e) {
         state.grid = null;
       }
+    } else {
+      state.segments = [];
+      state.offset = 0;
+      state.grid = null;
     }
+  }
+  function applySnapshot(snap) {
+    restoreSnapshot(snap);
     saveWorkspace();
     renderAll();
+  }
+  function pushUndo() {
+    undoStack.push(snapshotState());
+    if (undoStack.length > UNDO_MAX) undoStack.shift();
+    redoStack.length = 0;
+  }
+  function doUndo() {
+    const snap = undoStack.pop();
+    if (!snap) return;
+    redoStack.push(snapshotState());
+    if (redoStack.length > UNDO_MAX) redoStack.shift();
+    applySnapshot(snap);
     status(T('status.undoDone'));
+  }
+  function doRedo() {
+    const snap = redoStack.pop();
+    if (!snap) return;
+    undoStack.push(snapshotState());
+    if (undoStack.length > UNDO_MAX) undoStack.shift();
+    applySnapshot(snap);
+    status(T('status.redoDone'));
   }
   function status(msg, kind) {
     statusBar.textContent = msg;
@@ -165,9 +224,333 @@
       });
       // 播放线绘制在叠加层；全量重绘后同步当前播放线（非播放时 state.playTime 为 null → 清空）
       render.drawPlayHead(playHeadCanvas, state.view, state.playTime);
+      renderSourceRuler();
       // 同步 lastPlayHeadX，避免 view 变化后阈值判断用旧像素位置
       lastPlayHeadX = state.playTime != null ? render.timeToX(state.playTime, state.view, playHeadCanvas.clientWidth || playHeadCanvas.width) : null;
     });
+  }
+
+  // ---------- 双尺刻度 / 成片检查器 ----------
+  /** 渲染/播放入口：主轨 + 分轨；旧状态无 tracks 时回落为 rawMono 单轨。 */
+  function currentTracks() {
+    if (state.tracks && state.tracks.length) return state.tracks;
+    return state.rawMono
+      ? [{ id: 'primary', name: state.file ? state.file.name : '主轨', kind: 'primary', channels: [state.rawMono], sampleRate: state.sampleRate, duration: state.duration, gainDb: 0, muted: false, solo: false }]
+      : [];
+  }
+
+  /** 解码结果 → 主轨（保留源声道；多声道已在 audio.js 显式拒绝）。 */
+  function setPrimaryTrack(r, name) {
+    state.downmixed = !!r.downmixed;
+    state.tracks = [
+      MC.tracks.normalizeTrack({
+        id: 'primary',
+        name: name || (state.file ? state.file.name : '主轨'),
+        kind: 'primary',
+        channels: r.channels && r.channels.length ? r.channels : [r.rawMono],
+        sampleRate: r.sampleRate,
+        duration: r.duration,
+      }),
+    ];
+  }
+
+  /** 当前导出通道数（全 mono → 1；任一立体声 → 2），与试听/导出同源。 */
+  function mixChannelCount() {
+    return MC.tracks.channelCount(currentTracks());
+  }
+
+  let trackPanelView = null;
+  function ensureTrackPanel() {
+    if (!trackPanelView && trackPanelEl) {
+      trackPanelView = MC.trackPanel.create(trackPanelEl, {
+        onAdd: () => { if (stemInput) stemInput.click(); },
+        onChange: patchTrack,
+        onRemove: removeTrack,
+      });
+    }
+    return trackPanelView;
+  }
+
+  function refreshTrackPanel() {
+    if (!trackPanelEl) return;
+    trackPanelEl.hidden = !state.rawMono;
+    if (trackPanelEl.hidden) return;
+    const view = ensureTrackPanel();
+    view.setTracks(currentTracks(), mixChannelCount());
+    view.setNotice(state.downmixed ? T('hint.monoFallback') : '');
+  }
+
+  /** 切文件时先清空轨道视图，避免旧文件的轨道行留在 DOM 里。 */
+  function clearTrackPanel() {
+    if (trackPanelView) {
+      trackPanelView.setTracks([], 1);
+      trackPanelView.setNotice('');
+    }
+    if (trackPanelEl) trackPanelEl.hidden = true;
+  }
+
+  /** 轨道级增益/静音/独听：只改模型，混音缓存失效后按当前播放位置重播。 */
+  function patchTrack(id, patch) {
+    const track = state.tracks.find((t) => t.id === id);
+    if (!track) return;
+    if (patch.gainDb != null) track.gainDb = MC.tracks.clampGainDb(patch.gainDb);
+    if (patch.muted != null) track.muted = !!patch.muted;
+    if (patch.solo != null) track.solo = !!patch.solo;
+    player.resetCache();
+    refreshTrackPanel();
+    if (player.isMixPlaying()) player.seekMix(player.currentTime());
+  }
+
+  function removeTrack(id) {
+    const i = state.tracks.findIndex((t) => t.id === id);
+    if (i < 0) return;
+    const track = state.tracks[i];
+    if (track.kind === 'primary') return;
+    state.tracks.splice(i, 1);
+    player.resetCache();
+    refreshTrackPanel();
+    status(T('tracks.removed', { name: track.name }));
+  }
+
+  function stemErrorText(name, check) {
+    if (check.code === 'channels') return T('tracks.errChannels', { name: name, channels: check.stemChannels });
+    if (check.code === 'sampleRate') return T('tracks.errSampleRate', { name: name, rate: check.sampleRate, primary: check.primarySampleRate });
+    if (check.code === 'length') {
+      if (Array.isArray(check.channelLens)) {
+        return T('tracks.errChannelLens', { name: name, lens: check.channelLens.join(' / ') });
+      }
+      const diff = check.diff > 0 ? '+' + check.diff : String(check.diff);
+      return T('tracks.errLength', { name: name, frames: check.frames, primary: check.primaryFrames, diff: diff });
+    }
+    return T('tracks.errNoData', { name: name });
+  }
+
+  /** 导入已对齐分轨：逐帧校验采样率/声道/长度，任何不符都显式拒绝，不降混不补齐。 */
+  async function importStems(files) {
+    if (!state.tracks.length) {
+      status(T('status.noTrack'), 'warn');
+      return;
+    }
+    const primary = state.tracks[0];
+    const view = ensureTrackPanel();
+    view.setError('');
+    let added = 0;
+    for (const file of files) {
+      try {
+        const r = await audio.decodeAudioFile(file);
+        const stem = MC.tracks.normalizeTrack({
+          id: 'stem-' + Date.now() + '-' + added,
+          name: file.name,
+          kind: 'stem',
+          channels: r.channels && r.channels.length ? r.channels : [r.rawMono],
+          sampleRate: r.sampleRate,
+          duration: r.duration,
+        });
+        const check = MC.tracks.validateStemAlignment(stem, primary);
+        if (!check.ok) {
+          const msg = stemErrorText(file.name, check);
+          view.setError(msg);
+          status(msg, 'error');
+          continue;
+        }
+        state.tracks.push(stem);
+        added++;
+      } catch (e) {
+        const msg = T('tracks.importFailed', { name: file.name, msg: e.message });
+        view.setError(msg);
+        status(msg, 'error');
+      }
+    }
+    if (added) {
+      player.resetCache();
+      refreshTrackPanel();
+      const last = state.tracks[state.tracks.length - 1];
+      let msg = T('tracks.added', { name: last.name });
+      if (last.channels.length === 1 && mixChannelCount() === 2) msg += ' · ' + T('tracks.monoToStereo');
+      msg += ' · ' + T('tracks.sessionOnly');
+      status(msg);
+    }
+  }
+
+  /** 成片采样布局：唯一时间轴（parts 按源采样率取整，spans 由 export.layoutMix 给出）。 */
+  function mixTimeline() {
+    const sr = state.sampleRate || analysis.DEFAULT_ANALYSIS_SR;
+    const entries = [];
+    for (const item of state.sequence) {
+      const part = seq.itemToPart(item, sr);
+      if (part.end > part.start) entries.push({ item: item, part: part });
+    }
+    const parts = entries.map((e) => e.part);
+    const crossfade = Math.round(((store.loadGlobalSettings().crossfadeMs || 0) / 1000) * sr);
+    return { sampleRate: sr, entries: entries, parts: parts, layout: exp.layoutMix(parts, crossfade) };
+  }
+
+  /** 刻度步长：按像素密度取 1/2/5 × 10ⁿ 秒。 */
+  function rulerStep(secPerTick) {
+    const raw = Math.max(1e-6, secPerTick);
+    const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+    const norm = raw / pow;
+    return (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * pow;
+  }
+
+  /** 源尺：有网格时按小节落真实刻度和编号，无网格时落时间刻度；随视口平移缩放。 */
+  function renderSourceRuler() {
+    if (!sourceRulerTicks) return;
+    const w = sourceRulerTicks.clientWidth;
+    const view = state.view;
+    if (!state.pcm || !w || !view) { sourceRulerTicks.textContent = ''; return; }
+    const labels = [];
+    if (state.grid && state.grid.bars && state.grid.bars.length) {
+      for (const bar of state.grid.bars) {
+        const t = bar.startTime;
+        if (t < view.start - 1e-6 || t > view.end + 1e-6) continue;
+        labels.push({ t: t, text: String(bar.barNumber) });
+      }
+    } else {
+      const step = rulerStep(((view.end - view.start) / w) * 58);
+      for (let t = Math.ceil(view.start / step) * step; t <= view.end + 1e-9; t += step) {
+        labels.push({ t: t, text: ui.fmtTime(t) });
+      }
+    }
+    const frag = document.createDocumentFragment();
+    let lastX = -1e9;
+    for (const item of labels) {
+      const x = render.timeToX(item.t, view, w);
+      if (x < -2 || x > w + 2 || x - lastX < 30) continue;
+      lastX = x;
+      const tick = document.createElement('span');
+      tick.className = 'rail-tick';
+      tick.style.left = x + 'px';
+      tick.textContent = item.text;
+      frag.appendChild(tick);
+    }
+    sourceRulerTicks.textContent = '';
+    sourceRulerTicks.appendChild(frag);
+  }
+
+  /** 成片尺：按布局 spans 的样本边界落刻度（段起点 + 总长），接缝单独标色。 */
+  function renderMixRuler(tl) {
+    if (!mixRulerTicks) return;
+    const w = mixRulerTicks.clientWidth;
+    const model = tl || mixTimeline();
+    const layout = model.layout;
+    if (!w || !layout.spans.length) { mixRulerTicks.textContent = ''; return; }
+    const sr = model.sampleRate;
+    const marks = layout.spans.map((s, i) => ({ sample: s.at, seam: i > 0 }));
+    marks.push({ sample: layout.totalSamples, seam: false, end: true });
+    const frag = document.createDocumentFragment();
+    let lastX = -1e9;
+    for (const mark of marks) {
+      const x = (mark.sample / layout.totalSamples) * w;
+      if (x < -2 || x > w + 2 || (!mark.end && x - lastX < 44)) continue;
+      lastX = x;
+      const tick = document.createElement('span');
+      tick.className = 'rail-tick' + (mark.seam ? ' is-seam' : '');
+      tick.style.left = x + 'px';
+      tick.textContent = ui.fmtTime(mark.sample / sr);
+      frag.appendChild(tick);
+    }
+    mixRulerTicks.textContent = '';
+    mixRulerTicks.appendChild(frag);
+  }
+
+  /** 序列项 → 检查器条目（只提供显示与缺省值，时间仍来自 layout）。 */
+  function mixInspectorItems(model) {
+    return model.entries.map((e) => {
+      const it = e.item;
+      const name = it.silent ? '' : (it.startBar != null && it.endBar != null
+        ? T('mix.barRange', { from: it.startBar, to: it.endBar })
+        : T('mix.span', { from: ui.fmtTime(it.startTime), to: ui.fmtTime(it.endTime) }));
+      return {
+        id: it.id,
+        name: name,
+        silent: !!it.silent,
+        gainDb: Number(it.gainDb) || 0,
+        lowDb: Number(it.lowDb) || 0,
+        highDb: Number(it.highDb) || 0,
+        fadeInMs: Number(it.fadeInMs) || 0,
+        fadeOutMs: Number(it.fadeOutMs) || 0,
+        joinMs: it.joinMs == null ? null : Number(it.joinMs),
+        source: it.silent ? null : { label: name, startSec: it.startTime, endSec: it.endTime },
+      };
+    });
+  }
+
+  let mixView = null;
+  let mixSelectedId = null;
+
+  /** 同步检查器：结构不变时只刷新段与检查器，不重建整表。 */
+  function refreshMixView() {
+    if (!mixEditorHost || !MC.mixView) return;
+    const model = mixTimeline();
+    const items = mixInspectorItems(model);
+    mixEditorHost.hidden = items.length === 0;
+    if (!mixView) {
+      mixView = MC.mixView.create(mixEditorHost, {
+        sampleRate: model.sampleRate,
+        layout: model.layout,
+        items: items,
+        selectedId: mixSelectedId,
+        T: T,
+        onSelect: function (id) { mixSelectedId = id; },
+        onPatch: patchMixItem,
+        onPreviewSeam: previewMixSeam,
+      });
+    } else {
+      mixView.setData(model.layout, items, model.sampleRate);
+    }
+    renderMixRuler(model);
+  }
+
+  /** 检查器字段回写（patch 只含被改字段；joinMs:null = 恢复跟随全局）。 */
+  function patchMixItem(id, patch) {
+    const item = state.sequence.find((it) => String(it.id) === String(id));
+    if (!item || !patch) return;
+    pushUndo();
+    if (Object.prototype.hasOwnProperty.call(patch, 'gainDb')) {
+      item.gainDb = Math.max(-24, Math.min(24, Number(patch.gainDb) || 0));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'lowDb')) {
+      item.lowDb = Math.max(-12, Math.min(12, Number(patch.lowDb) || 0));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'highDb')) {
+      item.highDb = Math.max(-12, Math.min(12, Number(patch.highDb) || 0));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'fadeInMs')) {
+      item.fadeInMs = Math.max(0, Math.min(5000, Math.round(Number(patch.fadeInMs) || 0)));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'fadeOutMs')) {
+      item.fadeOutMs = Math.max(0, Math.min(5000, Math.round(Number(patch.fadeOutMs) || 0)));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'joinMs')) {
+      item.joinMs = patch.joinMs == null ? null : Math.max(0, Math.round(Number(patch.joinMs) || 0));
+    }
+    player.resetCache(); // parts 指纹含 DSP / 接缝，任何回写都让试听缓存失效
+    debouncedSaveWorkspace();
+    const card = Array.prototype.find.call(seqList.children || [], (c) => String(c.dataset.id) === String(id));
+    if (card) {
+      const fi = card.querySelector('.fade-in');
+      const fo = card.querySelector('.fade-out');
+      if (fi) fi.value = String(item.fadeInMs);
+      if (fo) fo.value = String(item.fadeOutMs);
+    }
+    refreshMixView();
+    renderSeqProgress();
+    ui.updateSeqInfo(seqInfo, state.sequence, seq, player.getMixDuration());
+  }
+
+  /** 接缝试听：播实际拼接缓冲的接缝局部（前后各 1.5s），不是原曲区间。 */
+  function previewMixSeam(seam) {
+    if (!seam) return;
+    const sr = state.sampleRate || 1;
+    const lead = Math.round(1.5 * sr);
+    const tail = Math.round(1.5 * sr) + (seam.overlapSamples || 0);
+    const result = player.previewMixRange(seam.atSample - lead, seam.atSample + tail);
+    if (result.action === 'playing') {
+      status(T('mix.previewStatus', { from: ui.fmtTime((seam.atSample - lead) / sr), to: ui.fmtTime((seam.atSample + tail) / sr) }));
+    } else if (result.action === 'tooShort') {
+      status(T('mix.previewTooShort'), 'warn');
+    }
   }
 
   // ---------- 拼接序列进度条 ----------
@@ -178,7 +561,12 @@
     const has = state.sequence.length > 0;
     seqProgress.hidden = !has;
     if (!has) return;
-    const { total, seams } = seq.progressMeta(state.sequence);
+    const model = mixTimeline();
+    const total = model.layout.totalSamples / model.sampleRate;
+    const seams = [];
+    for (let i = 1; i < model.layout.spans.length; i++) {
+      seams.push(model.layout.spans[i].at / model.sampleRate);
+    }
     seqProgressSeams.innerHTML = '';
     for (const s of seams) {
       const d = document.createElement('div');
@@ -195,7 +583,8 @@
   /** 播放中更新进度条（mix 时间轴，秒）。 */
   function updateSeqProgress(mt) {
     if (seqProgress.hidden) return;
-    const total = seq.totalDuration(state.sequence);
+    const model = mixTimeline();
+    const total = model.layout.totalSamples / model.sampleRate;
     const ratio = total > 0 ? Math.max(0, Math.min(1, mt / total)) : 0;
     seqProgressFill.style.width = (ratio * 100) + '%';
     seqProgressKnob.style.left = (ratio * 100) + '%';
@@ -204,12 +593,7 @@
 
   /** 拖动进度条 → 定位拼接时间轴（暂停后从该处继续播放）。 */
   function seekMix(mt) {
-    if (!state.sequence.length || anyInvalid()) return;
-    const total = seq.totalDuration(state.sequence);
-    mt = Math.max(0, Math.min(mt, total));
-    pausePlay(); // 记录断点并停止（mixPlaying → false）
-    mixPos = mt;
-    playSequence();
+    applyPlayResult(player.seekMix(mt));
   }
   function renderAll() {
     ui.renderSequenceList(seqList, state.sequence, {
@@ -220,9 +604,11 @@
       onSilentDur: setSilentDur,
       getGrid: () => state.grid,
     }, playingSeqId);
-    ui.updateSeqInfo(seqInfo, state.sequence, seq);
+    ui.updateSeqInfo(seqInfo, state.sequence, seq, player.getMixDuration());
     renderSeqProgress();
+    refreshMixView();
     btnPlaySeq.disabled = !state.sequence.length || anyInvalid();
+    refreshTrackPanel();
     updateQuickBar();
     renderWave();
   }
@@ -234,6 +620,14 @@
     render.setRenderScale(gs.renderScale);
     applyTheme(gs.theme);
     if (state.file) renderWave();
+    // 交叉淡化属于成片时间轴的一部分：静止改设置也要立即失效并重绘尺/进度/检查器
+    if (state.sequence.length) {
+      player.resetCache();
+      renderMixRuler(mixTimeline());
+      renderSeqProgress();
+      refreshMixView();
+      ui.updateSeqInfo(seqInfo, state.sequence, seq, player.getMixDuration());
+    }
   }
 
   /** 应用界面主题：切 `data-theme` 属性 + 同步波形 canvas 色值。 */
@@ -295,30 +689,22 @@
     const it = state.sequence.find((x) => x.id === id);
     if (!it || it.silent || !spec) return;
     pushUndo();
-    if (spec.mode === 'time' && spec.time) {
-      it.mode = 'time';
-      it.startTime = spec.time.startSec;
-      it.endTime = spec.time.endSec;
-    } else if (spec.bars) {
-      it.mode = 'bars';
-      it.startBar = spec.bars.startBar;
-      it.startCell = spec.bars.startCell;
-      it.endBar = spec.bars.endBar;
-      it.endCell = spec.bars.endCell;
-    }
+    Object.assign(it, spec);
     seq.syncItemTimes(it, state.grid);
     const empty = seq.isEmptyItem(it, state.duration || 0); // 空段落（无时长/无音频重叠）
     it.invalid = empty;
     if (it.invalid) {
       markInvalidCard(it, id);
       btnPlaySeq.disabled = true;
+      refreshMixView();
       debouncedSaveWorkspace();
       return;
     }
     debouncedSaveWorkspace();
     renderWave(); // 波形序列高亮变化（renderWave 内部 rAF 帧合并，连续输入不重复绘制）
     renderSeqProgress(); // 总时长/拼接点变化
-    ui.updateSeqInfo(seqInfo, state.sequence, seq); // 总时长文本
+    refreshMixView(); // 成片尺/检查器随新区间重排
+    ui.updateSeqInfo(seqInfo, state.sequence, seq, player.getMixDuration()); // 总时长文本
     btnPlaySeq.disabled = anyInvalid();
   }
 
@@ -337,11 +723,19 @@
       if (!keep) store.clearSettings(state.file); // 不保留：清除该文件缓存（下次打开为空白）
     }
     stopPlay();
-    undoStack.length = 0; // 撤销栈不跨文件
+    const generation = ++fileGeneration; // 切文件：代次变 → 在途分析/导出结果一律作废
+    const stale = () => generation !== fileGeneration;
+    tasks.setGeneration(generation);
+    exportTasks.setGeneration(generation);
+    undoStack.length = 0; // 撤销/重做不跨文件
+    redoStack.length = 0;
     state.file = file;
     waveWrap.classList.remove('no-file'); // 空态光标提示（pointer）→ 波形交互光标（crosshair）
     state.kind = audio.classifyFile(file);
     state.pcm = state.rawMono = state.audioBuffer = null;
+    state.tracks = [];
+    state.downmixed = false;
+    clearTrackPanel();
     state.meta = null;
     state.grid = null;
     state.segments = [{ bpm: null, beatsPerBar: 4, beatUnit: 4 }];
@@ -351,7 +745,7 @@
     state.pendingSelection = null;
     selToEnd.hidden = true;
     state.sequence = [];
-    mixCache = null; // 清空拼接缓存，避免旧拼接 buffer 悬挂到下次播放
+    player.resetCache(); // 清空拼接缓存，避免旧拼接 buffer 悬挂到下次播放
     state.peaks = null;
     state.playTime = null;
     state.cutPoints = null;
@@ -373,6 +767,7 @@
       videoResizer.hidden = false;
       applyVideoPaneWidth(videoPaneWidth, false);
       await videoEl.load();
+      if (stale()) return;
       // 等待元数据以便知道时长
       if (!videoEl.duration && !videoEl.readyState) {
         await new Promise((res) => {
@@ -380,6 +775,7 @@
           setTimeout(res, 8000);
         });
       }
+      if (stale()) return;
       state.duration = videoEl.duration || 0;
       state.view = { start: 0, end: Math.max(state.duration, 1) };
       // 导入时即提取音轨：默认优先 WebCodecs 直接解码（快），失败降级 captureStream；
@@ -390,8 +786,10 @@
         showHint(T('hint.extractSilent'));
         try {
           await captureVideoPcm();
+          if (stale()) return;
           hideHint();
         } catch (e2) {
+          if (stale()) return;
           extractError = e2.message;
           showHint(T('hint.extractFailedManual', { msg: e2.message }));
         }
@@ -399,9 +797,11 @@
         showHint(T('hint.extracting'));
         try {
           const r = await audio.decodeVideoAudioTrack(file, (p) => {
+            if (stale()) return;
             captureBar.hidden = false;
             captureFill.style.width = Math.round(p * 100) + '%';
           });
+          if (stale()) return;
           captureBar.hidden = true;
           state.pcm = r.pcm;
           state.rawMono = r.rawMono;
@@ -409,9 +809,11 @@
           state.duration = r.duration;
           state.peaks = render.buildPeaks(r.pcm);
           state.view = { start: 0, end: state.duration };
+          setPrimaryTrack(r, file.name);
           hideHint();
           renderWave();
         } catch (e) {
+          if (stale()) return;
           if (gs.videoExtract === 'webcodecs') {
             captureBar.hidden = true;
             extractError = e.message;
@@ -421,14 +823,17 @@
             showHint(T('hint.extractSilentNoWc'));
             try {
               await captureVideoPcm();
+              if (stale()) return;
               hideHint();
             } catch (e2) {
+              if (stale()) return;
               extractError = e2.message;
               showHint(T('hint.extractFailedManual', { msg: e2.message }));
             }
           }
         }
       }
+      if (stale()) return;
       const cached = applyCachedSettings();
       if (extractError) showHint(T('hint.extractFailedManual', { msg: extractError }));
       renderWave();
@@ -440,6 +845,7 @@
       showHint(T('hint.decoding'));
       try {
         const r = await audio.decodeAudioFile(file);
+        if (stale()) return;
         state.pcm = r.pcm;
         state.rawMono = r.rawMono;
         state.audioBuffer = r.audioBuffer;
@@ -447,16 +853,20 @@
         state.duration = r.duration;
         state.peaks = render.buildPeaks(r.pcm);
         state.view = { start: 0, end: r.duration };
+        setPrimaryTrack(r, file.name);
         hideHint();
         const cached = applyCachedSettings();
         renderWave();
         status(cached ? T('status.appliedCached', { name: file.name }) : T('status.ready', { name: file.name }));
       } catch (e) {
+        if (stale()) return;
         showHint(T('status.decodeFailedMsg', { msg: e.message }));
         status(T('status.decodeFailed'));
       }
     }
-    await loadMetaForFile();
+    if (stale()) return;
+    await loadMetaForFile(generation);
+    if (stale()) return;
     renderAll();
   }
 
@@ -464,26 +874,37 @@
    * 解析当前文件元数据并与 per-file 编辑值合并（解析失败静默为空）。
    * 封面不持久化，每次导入重新解析。
    */
-  async function loadMetaForFile() {
+  async function loadMetaForFile(generation) {
+    const file = state.file;
+    if (!file) return;
     let parsed = {};
     try {
-      parsed = MC.parseMetadata(await state.file.arrayBuffer(), audio.extOf(state.file.name));
+      parsed = MC.parseMetadata(await file.arrayBuffer(), audio.extOf(file.name));
     } catch (e) {
       parsed = {};
     }
-    const edited = store.loadMetadata(state.file) || {};
+    if (generation != null && generation !== fileGeneration) return;
+    const edited = store.loadMetadata(file) || {};
     state.meta = MC.mergeMeta(parsed, edited);
-    MC.metaModal.setData({ fileName: state.file.name, meta: state.meta });
+    MC.metaModal.setData({ fileName: file.name, meta: state.meta });
   }
 
   /** 返回是否命中缓存并应用。 */
   function applyCachedSettings() {
     if (!state.file) return false;
     const cached = store.loadSettings(state.file);
-    if (cached && cached.segments && cached.segments[0]) {
+    const hasGrid = !!(cached && cached.segments && cached.segments[0]);
+    const hasSeq = !!(cached && Array.isArray(cached.sequence) && cached.sequence.length);
+    if (hasGrid || hasSeq) {
       const seq = cached.sequence;
-      // applySettings 内的 saveWorkspace 会用当前（空）序列覆盖缓存，先记下再存回
-      applySettings(cached.segments, cached.offset || 0);
+      if (hasGrid) {
+        // applySettings 内的 saveWorkspace 会用当前（空）序列覆盖缓存，先记下再存回
+        applySettings(cached.segments, cached.offset || 0);
+      } else {
+        state.segments = [];
+        state.offset = 0;
+        state.grid = null;
+      }
       restoreSequence(seq);
       saveWorkspace();
       // 恢复上次视图（缩放/平移），越界则回退到全览
@@ -520,6 +941,8 @@
       offset: state.offset,
       sequence: state.sequence.map((it) => ({
         mode: it.mode,
+        startMode: it.startMode,
+        endMode: it.endMode,
         startBar: it.startBar,
         endBar: it.endBar,
         startCell: it.startCell,
@@ -528,9 +951,15 @@
         endTime: it.endTime,
         fadeInMs: it.fadeInMs,
         fadeOutMs: it.fadeOutMs,
+        gainDb: Number(it.gainDb) || 0,
+        lowDb: Number(it.lowDb) || 0,
+        highDb: Number(it.highDb) || 0,
+        joinMs: it.joinMs == null ? null : it.joinMs,
         silent: !!it.silent,
         durationSec: it.silent ? it.durationSec : undefined,
         unit: it.silent ? it.unit : undefined,
+        cells: it.silent ? it.cells : undefined,
+        resolution: it.silent ? it.resolution : undefined,
         qty: it.silent ? it.qty : undefined,
         bpm: it.silent ? it.bpm : undefined,
         beatsPerBar: it.silent ? it.beatsPerBar : undefined,
@@ -557,12 +986,44 @@
     if (!Array.isArray(list)) return;
     for (const rec of list) {
       let it = null;
-      if (rec.startTime != null && rec.endTime != null) {
+      const mixFields = {
+        gainDb: Number(rec.gainDb) || 0,
+        lowDb: Number(rec.lowDb) || 0,
+        highDb: Number(rec.highDb) || 0,
+        joinMs: rec.joinMs == null || !Number.isFinite(Number(rec.joinMs))
+          ? null : Math.max(0, Number(rec.joinMs)),
+      };
+      if (rec.silent) {
+        it = {
+          id: seq.newId(),
+          mode: 'time',
+          silent: true,
+          durationSec: Number(rec.durationSec) || 0,
+          unit: (rec.unit === 'bar' || rec.unit === 'beat') ? rec.unit : 'sec',
+          qty: rec.qty,
+          cells: rec.cells || 0,
+          resolution: rec.resolution || rec.beatsPerBar || 4,
+          bpm: rec.bpm,
+          beatsPerBar: rec.beatsPerBar,
+          beatUnit: rec.beatUnit,
+          startBar: null,
+          endBar: null,
+          startCell: null,
+          endCell: null,
+          startTime: 0,
+          endTime: 0,
+          fadeInMs: rec.fadeInMs || 0,
+          fadeOutMs: rec.fadeOutMs || 0,
+          invalid: !!rec.invalid,
+        };
+      } else if (rec.startMode || rec.endMode || (rec.startTime != null && rec.endTime != null)) {
         // 迁移规则：startBar 非空 → 小节/格为底层（旧数据均为小节来源）；否则精确时间锚定
         const isBars = rec.startBar != null && rec.endBar != null;
         it = {
           id: seq.newId(),
-          mode: (rec.mode === 'time' || rec.mode === 'bars') ? rec.mode : (isBars ? 'bars' : 'time'),
+          mode: rec.mode || (isBars ? 'bars' : 'time'),
+          startMode: rec.startMode,
+          endMode: rec.endMode,
           startBar: rec.startBar != null ? rec.startBar : null,
           endBar: rec.endBar != null ? rec.endBar : null,
           startCell: rec.startCell != null ? rec.startCell : (isBars ? 1 : null),
@@ -573,7 +1034,7 @@
           fadeOutMs: rec.fadeOutMs || 0,
           invalid: !!rec.invalid,
         };
-        if (it.mode === 'bars') seq.syncItemTimes(it, state.grid); // 补派生时间缓存
+        seq.syncItemTimes(it, state.grid);
       } else if (state.grid && rec.startBar != null && rec.endBar != null) {
         // 旧缓存：无时间字段，按小节重建
         it = seq.createItem(state.grid, rec.startBar, rec.endBar);
@@ -582,7 +1043,10 @@
           it.fadeOutMs = rec.fadeOutMs || 0;
         }
       }
-      if (it) state.sequence.push(it);
+      if (it) {
+        Object.assign(it, mixFields);
+        state.sequence.push(it);
+      }
     }
   }
 
@@ -621,7 +1085,7 @@
   /** 按当前 state.segments/offset 重建网格并重绘。 */
   function applyGridSettings() {
     try {
-      const resolved = analysis.resolveSegments(state.segments, state.duration);
+      const resolved = analysis.resolveSegments(state.segments, state.duration, state.offset);
       state.grid = analysis.buildGrid({ segments: resolved, offset: state.offset, duration: state.duration });
       seq.resyncGridItems(state.sequence, state.grid); // 小节/格定义段随新网格重算派生时间（内容随小节移动）
       hideHint(); // 网格应用后不再显示波形中央的交互提示（避免覆盖波形）
@@ -709,6 +1173,7 @@
 
   function openSettings() {
     if (!state.file) return;
+    bpmModalEpoch++; // 重开识别弹窗：在途识别结果不得回填到新实例
     mod.open(
       { segments: state.segments, offset: state.offset },
       {
@@ -726,11 +1191,14 @@
    * @param {object} seg 该行当前输入（可能未填全）
    */
   async function autoDetect(segIndex, seg, allSegs, range, autoOpts) {
+    const generation = fileGeneration;
+    const epoch = bpmModalEpoch;
     if (state.kind === 'video' && !state.pcm) {
       status(T('hint.extractRapid'));
       await captureVideoPcm();
+      if (generation !== fileGeneration) return null; // 切文件：本次识别作废
     }
-    if (!state.pcm) throw new Error('没有可分析的音频数据');
+    if (!state.pcm) throw Object.assign(new Error(T('error.noAudio')), { i18nKey: 'error.noAudio' });
 
     // 前段长度累计（用窗口内当前行输入，而非已应用设置）
     let windowStart = 0;
@@ -738,22 +1206,41 @@
       const s = allSegs[i] || {};
       const bpm = parseFloat(s.bpm);
       if (!isFinite(bpm) || bpm <= 0) {
-        return { error: '第 ' + (i + 1) + ' 段需先填写 BPM' };
+        return {
+          error: T('error.segBpmMissing', { n: i + 1 }),
+          i18nKey: 'error.segBpmMissing',
+          i18nParams: { n: i + 1 },
+        };
       }
-      const barDur = (60 / bpm) * (s.beatsPerBar || 4);
-      if (s.bars && s.bars > 0) windowStart += s.bars * barDur;
-      else if (s.durationSec != null && s.durationSec >= 0) windowStart += s.durationSec;
-      else return { error: '第 ' + (i + 1) + ' 段需先指定长度（自动识别依赖段起点）' };
+      const seconds = MC.musicTime.segmentSeconds(s);
+      if (Number.isFinite(seconds) && seconds >= 0) windowStart += seconds;
+      else {
+        return {
+          error: T('error.segLengthMissing', { n: i + 1 }),
+          i18nKey: 'error.segLengthMissing',
+          i18nParams: { n: i + 1 },
+        };
+      }
     }
 
     // 识别窗口：该段指定时长则仅识别窗口内，否则识别到末尾
     let windowEnd = state.duration;
-    if (seg.durationSec != null && seg.durationSec >= 0) {
-      windowEnd = Math.min(windowStart + seg.durationSec, state.duration);
+    const requestedLength = MC.musicTime.segmentSeconds(seg);
+    if (Number.isFinite(requestedLength) && requestedLength > 0) {
+      windowEnd = Math.min(windowStart + requestedLength, state.duration);
     }
     status(T('hint.analyzing'));
     await new Promise((r) => setTimeout(r, 0)); // 让步一帧，让状态栏提示可见
-    const r = analyzeWindow(windowStart, windowEnd, range);
+    const task = analyzeWindow(windowStart, windowEnd, range);
+    const res = await task.promise;
+    // 过期防护：切文件、同类型新任务、识别弹窗已关 → 结果丢弃（不写界面、不覆盖输入）
+    if (task.generation !== fileGeneration) return null;
+    if (task.id && task.id !== lastBpmTaskId) return null;
+    if (!bpmModalOpen()) return null;
+    if (epoch !== bpmModalEpoch) return null; // 关闭后重开：旧结果不得写进新弹窗
+    if (res.status === 'failed') throw new Error((res.error && res.error.message) || '识别失败');
+    if (res.status !== 'done') return null;
+    const r = res.value;
     if (r && r.error) {
       status(r.error);
       return { error: r.error };
@@ -772,13 +1259,45 @@
     // autoOpts.padBar：识别后额外留空一小节（批注 a4，仅第 1 段生效）
     const out = segIndex === 0 ? { bpm: r.bpm, offset: r.offset } : { bpm: r.bpm };
     if (segIndex === 0 && autoOpts && autoOpts.padBar && out.offset != null) {
-      out.offset = analysis.padBarOffset(out.offset, r.bpm, seg.beatsPerBar || 4);
+      out.offset = analysis.padBarOffset(out.offset, r.bpm, seg.beatsPerBar || 4, seg.beatUnit || 4);
       out.padded = true;
     }
     if (r.bpmCandidates && r.bpmCandidates.length) out.cands = r.bpmCandidates;
     return out;
   }
 
+  // 最近一次 BPM 分析任务编号（回填前核对：新任务已提交则旧回复失效）
+  let lastBpmTaskId = 0;
+  // 识别弹窗开启代次：关闭后重开即失效旧回填（modal.js 的 close() 不发事件）
+  let bpmModalEpoch = 0;
+
+  // 端到端测试入口（tools/verify_s3a_guards.mjs）：页面内直接驱动 autoDetect，
+  // 并能在识别在途时只破坏单个过期判据——只加代次 / 只改当前 BPM 任务编号，
+  // 不碰 DOM、弹窗与 epoch，避免被 :800/:801 的关弹窗与重开代次遮蔽。
+  mod.autoDetect = autoDetect;
+  mod.__bumpFileGeneration = () => { fileGeneration++; };
+  mod.__supersedeBpmTask = () => { lastBpmTaskId = -1; };
+  mod.__trackInfo = () => state.tracks.map((t) => {
+    let peak = 0;
+    for (const ch of t.channels) {
+      for (let i = 0; i < ch.length; i++) {
+        const a = Math.abs(ch[i]);
+        if (a > peak) peak = a;
+      }
+    }
+    return { id: t.id, name: t.name, kind: t.kind, channels: t.channels.length, peak: peak };
+  });
+
+  /** 识别弹窗是否仍开着（modal.js 的 close() 不发事件，只能看 DOM）。 */
+  function bpmModalOpen() {
+    const overlay = document.getElementById('modalOverlay');
+    return !!(overlay && !overlay.hidden);
+  }
+
+  /**
+   * 提交一次 BPM 分析任务（Worker 执行），返回 {id, generation, promise}。
+   * 送进 Worker 的是窗口副本：state.pcm 仍可播放/绘制（不 transfer、不 detach）。
+   */
   function analyzeWindow(startSec, endSec, range) {
     const sr = analysis.DEFAULT_ANALYSIS_SR; // state.pcm 已降采样到分析采样率
     const gs = store.loadGlobalSettings();
@@ -787,19 +1306,30 @@
     const s = Math.max(0, Math.floor(startSec * sr));
     const e = Math.min(state.pcm.length, Math.ceil(endSec * sr));
     const win = state.pcm.subarray(s, e);
+    const local = (value) => ({ id: 0, generation: fileGeneration, promise: Promise.resolve({ status: 'done', value }) });
     // 能量预检：无声/近无声窗口直接返回，避免全窗分析空转（近无音轨视频秒级反馈）；
     // 放在长度检查之前——空/单样本窗口 RMS 为 0 或 NaN，能正确落到对应分支
-    if (analysis.rmsOf(win) < 1e-4) return { bpm: null, offset: 0, error: T('hint.lowEnergy') };
-    if (win.length < sr * 1) return { bpm: null, offset: 0 };
+    if (analysis.rmsOf(win) < 1e-4) return local({ bpm: null, offset: 0, error: T('hint.lowEnergy') });
+    if (win.length < sr * 1) return local({ bpm: null, offset: 0 });
     // BPM Tap：非空 range（[tap×0.8, tap×1.2]）覆盖本次识别搜索窗（不改全局设置）
-    return analysis.analyze(win, {
-      sampleRate: sr, hop, delta,
-      minBpm: range ? range.minBpm : gs.minBpm,
-      maxBpm: range ? range.maxBpm : gs.maxBpm,
+    const minBpm = range ? range.minBpm : gs.minBpm;
+    const maxBpm = range ? range.maxBpm : gs.maxBpm;
+    const pcm = win.slice();
+    const task = tasks.submit({
+      kind: 'bpm',
+      generation: fileGeneration,
+      payload: { pcm, opts: { sampleRate: sr, hop, delta, minBpm, maxBpm } },
+      snapshot: {
+        sampleRate: sr, hop, delta, sensitivity: gs.sensitivity, minBpm, maxBpm,
+        window: { startSec, endSec, fromSample: s, toSample: e, samples: pcm.length },
+      },
     });
+    lastBpmTaskId = task.id;
+    return task;
   }
 
   function captureVideoPcm() {
+    const generation = fileGeneration;
     return new Promise((resolve, reject) => {
       if (videoEl.readyState < 1) {
         reject(new Error('视频尚未加载完成'));
@@ -809,21 +1339,26 @@
       captureFill.style.width = '0%';
       audio
         .captureVideoPcm(videoEl, (p) => {
+          if (generation !== fileGeneration) return;
           captureFill.style.width = Math.round(p * 100) + '%';
         }, store.loadGlobalSettings().captureRate)
         .then((r) => {
+          if (generation !== fileGeneration) { resolve(r); return; } // 切文件：旧音轨不得回写状态
+          captureBar.hidden = true;
           state.pcm = r.pcm;
           state.rawMono = r.rawMono;
           state.sampleRate = r.sampleRate;
           state.duration = r.duration;
           state.peaks = render.buildPeaks(r.pcm);
           state.view = { start: 0, end: state.duration };
-          captureBar.hidden = true;
+          setPrimaryTrack(r, state.file ? state.file.name : '主轨');
           renderWave();
+          refreshTrackPanel();
           status(T('status.trackDone'));
           resolve(r);
         })
         .catch((e) => {
+          if (generation !== fileGeneration) { reject(e); return; }
           captureBar.hidden = true;
           reject(e);
         });
@@ -841,10 +1376,18 @@
     return { start: 0, end: state.duration };
   }
 
-  /** 按参数分析自动剪辑方案（同步；更新剪切点标记与状态栏）。返回带展示字段的方案或 null。 */
-  function analyzeAutoCutPlan(params) {
+  // 自动剪辑方案与任务号：弹窗 onAnalyze 是同步接口（autoCutModal.reanalyze 直接渲染
+  // 返回值），参数变更先返回当前方案占位，Worker 完成后按同一参数重开弹窗刷新。
+  let autoCutPlan = null;
+  let autoCutTaskId = 0;
+
+  /** 提交一次自动剪辑分析任务（Worker），更新剪切点标记与状态栏。
+   *  返回带展示字段的方案；null = 无方案；{stale:true} = 已作废（切文件/新任务）。 */
+  async function analyzeAutoCutPlan(params) {
+    const generation = fileGeneration;
     const range = autoCutRange();
-    const plan = MC.autoCut.buildPlan(state.pcm, {
+    const rangeFull = !state.grid;
+    const planOpts = {
       sr: analysis.DEFAULT_ANALYSIS_SR,
       grid: params.alignGrid ? state.grid : null,
       duration: state.duration,
@@ -852,22 +1395,74 @@
       searchEnd: range.end,
       minSegSec: params.minSegSec,
       anchor: params.anchor || undefined,
+    };
+    const task = tasks.submit({
+      kind: 'autocut',
+      generation,
+      // 整条 PCM 副本送 Worker：buildPlan 按 pcm 起点索引时间轴，切片会改语义
+      payload: { pcm: new Float32Array(state.pcm), opts: planOpts },
+      snapshot: {
+        sampleRate: planOpts.sr, duration: planOpts.duration,
+        searchStart: range.start, searchEnd: range.end,
+        minSegSec: params.minSegSec, alignGrid: !!params.alignGrid,
+        anchor: params.anchor ? { start: params.anchor.start, end: params.anchor.end } : null,
+        rangeFull,
+        gridBars: state.grid && state.grid.bars ? state.grid.bars.length : 0,
+      },
     });
+    autoCutTaskId = task.id;
+    const res = await task.promise;
+    if (generation !== fileGeneration || task.id !== autoCutTaskId) return { stale: true };
+    if (res.status === 'failed') throw new Error((res.error && res.error.message) || '分析失败');
+    if (res.status !== 'done') return { stale: true };
+    const plan = res.value;
     if (!plan.segments.length) {
+      autoCutPlan = null;
       state.cutPoints = null;
       renderWave();
       status(T('autoCut.none'));
       return null;
     }
+    autoCutPlan = Object.assign({}, plan, {
+      searchStart: range.start,
+      searchEnd: range.end,
+      rangeFull,
+      anchored: !!params.anchor,
+    });
     state.cutPoints = plan.cuts.map((c) => c.time);
     renderWave();
     status(T('autoCut.done', { n: plan.cuts.length, m: plan.segments.length }));
-    return Object.assign({}, plan, {
-      searchStart: range.start,
-      searchEnd: range.end,
-      rangeFull: !state.grid,
-      anchored: !!params.anchor,
-    });
+    return autoCutPlan;
+  }
+
+  /** 弹窗参数变更（同步接口）：先返回当前方案占位，Worker 完成后刷新弹窗。 */
+  function requestAutoCutPlan(params) {
+    analyzeAutoCutPlan(params)
+      .then((plan) => {
+        if (!plan || plan.stale) return; // 已作废/无方案：弹窗状态保持不变
+        MC.autoCutModal.open(plan, autoCutModalOpts(params));
+      })
+      .catch((e) => status(T('status.autoCutAnalyzeFailed', { msg: e.message }), 'error'));
+    return autoCutPlan;
+  }
+
+  /** 关闭自动剪辑弹窗：在途分析作废（结果不得回写、不得触发下载）。 */
+  function cancelAutoCutAnalysis() {
+    tasks.cancelKind('autocut', 'autocut-closed');
+    autoCutPlan = null;
+    clearAutoCutMarks();
+  }
+
+  /** 方案弹窗回调集合（打开与刷新共用同一份）。 */
+  function autoCutModalOpts(params) {
+    return {
+      params,
+      onImport: (p) => importAutoCutPlan(p),
+      onAnalyze: requestAutoCutPlan,
+      onPreview: previewAutoCutRange,
+      onCancel: cancelAutoCutAnalysis,
+      getGrid: () => state.grid,
+    };
   }
 
   /** 运行自动剪辑：分析无痕剪切点并打开方案弹窗。 */
@@ -882,54 +1477,33 @@
     }
     status(T('autoCut.scanning'));
     await new Promise((r) => setTimeout(r, 0)); // 让步一帧，让状态栏提示可见
-    const result = analyzeAutoCutPlan({ minSegSec: 3, alignGrid: true });
+    const params = { minSegSec: 3, alignGrid: true };
+    let result;
+    try {
+      result = await analyzeAutoCutPlan(params);
+    } catch (e) {
+      status(T('status.autoCutAnalyzeFailed', { msg: e.message }), 'error');
+      return;
+    }
+    if (result && result.stale) return; // 切文件/新任务：不打开弹窗
     if (!result) {
       // 无方案：仍打开弹窗（showEmpty 展示提示），保留参数行供用户调参重试
       const range = autoCutRange();
       MC.autoCutModal.open(
         { cuts: [], segments: [], searchStart: range.start, searchEnd: range.end, rangeFull: !state.grid },
-        {
-          params: { minSegSec: 3, alignGrid: true },
-          onImport: (p) => importAutoCutPlan(p),
-          onAnalyze: (params) => analyzeAutoCutPlan(params),
-          onPreview: previewAutoCutRange,
-          onCancel: clearAutoCutMarks,
-          getGrid: () => state.grid,
-        }
+        autoCutModalOpts(params)
       );
       return;
     }
-    MC.autoCutModal.open(result, {
-      params: { minSegSec: 3, alignGrid: true },
-      onImport: (p) => importAutoCutPlan(p),
-      onAnalyze: (params) => analyzeAutoCutPlan(params),
-      onPreview: previewAutoCutRange,
-      onCancel: clearAutoCutMarks,
-      getGrid: () => state.grid,
-    });
+    MC.autoCutModal.open(result, autoCutModalOpts(params));
   }
 
   /** 试听方案区间：播放原曲 [start, end]（弹窗「▶」按钮；先停当前播放）。 */
   function previewAutoCutRange(start, end) {
-    const d = state.duration || 0;
-    start = Math.max(0, Math.min(start, d));
-    end = Math.min(Math.max(start + 0.001, end), d);
-    if (end - start <= 0.01) return;
-    pausePlay(); // 清理旧播放/残留
-    const onEnd = () => {
-      stopPlay();
-      status(T('status.previewEnd'));
-    };
-    status(T('autoCut.previewing', { from: ui.fmtTime(start), to: ui.fmtTime(end) }));
-    if (state.kind === 'video' && videoEl.src) {
-      playing = true;
-      btnPlay.textContent = T('wave.pause');
-      playVideoSegment(start, end, onEnd);
-    } else if (state.audioBuffer) {
-      playing = true;
-      btnPlay.textContent = T('wave.pause');
-      playAudioSegment(start, end, onEnd);
-    } else {
+    const r = player.previewRange(start, end);
+    if (r.action === 'playing') {
+      status(T('autoCut.previewing', { from: ui.fmtTime(r.start), to: ui.fmtTime(r.end) }));
+    } else if (r.action === 'noTrack') {
       status(T('autoCut.noTrack'));
     }
   }
@@ -998,6 +1572,13 @@
     }
     const r = seq.snapRange(state.grid, t0, t1);
     state.pendingSelection = r;
+    if (!r) {
+      btnAddSelection.disabled = true;
+      selToEnd.hidden = true;
+      renderWave();
+      status(T('musicTime.outsideGrid'));
+      return;
+    }
     btnAddSelection.disabled = false;
     selToEnd.hidden = false;
     renderWave();
@@ -1049,57 +1630,25 @@
     renderAll();
   }
 
-  /** 静音段时长编辑（卡片折叠区，秒）。编辑后语义退化为「精确时长」（音乐单位随动语义不再成立）。 */
-  function setSilentDur(id, sec) {
+  function setSilentDur(id, spec, sec) {
     const it = state.sequence.find((x) => x.id === id);
-    if (!it || !it.silent) return;
+    if (!it || !it.silent || !(sec > 0) || !Number.isFinite(sec)) return;
     pushUndo();
-    it.durationSec = Math.round(sec * 1000) / 1000;
-    it.unit = 'sec'; // 退化：精确时长定义（节拍器不打点）
-    it.qty = it.durationSec;
+    Object.assign(it, spec, { durationSec: sec });
     saveWorkspace();
     renderAll();
     status(T('status.silentAdded', { dur: ui.fmtTime(it.durationSec) }));
   }
 
   // ---------- 播放 ----------
-  let mixCache = null; // { key: string, buffer: AudioBuffer } —— 序列内容不变的拼接结果缓存
   let followMs = 90; // 视频跟随 seek 节流间隔（缓存自高级设置）
-  let playTimer = null;
-  let playSource = null;
-  let playCtx = null;
-  let playStartCtxTime = 0;
-  let playStartPos = 0;
-  let playing = false;
-  let mixPlaying = false; // 拼接播放（先拼接成连续 buffer 再一次性播放，消除段间调度间隔）
-  let mixPos = 0; // 拼接时间轴断点（秒）；暂停保留、停止重置为 0
   let playingSeqId = null; // 拼接播放中当前段的序列卡片 id（用于高亮）；null = 无高亮
-  let lastSeqPlay = false; // 空格恢复的播放来源：true=拼接序列（暂停断点续），false=原曲
-  let playAnalyser = null; // 律动品牌标数据源（AnalyserNode，播放时采集时域振幅）
-  let pulseData = null; // analyser 时域采样缓冲
   let pulseColor = null; // 律动条颜色缓存（主题切换时由 applyTheme 置空失效）
   let pulseEnv = null;   // 律动条包络状态（RMS + 快攻慢放平滑，避免逐帧闪烁）
+  let lastVideoSeek = 0; // 视频跟随 seek 节流时刻
+  let lastPlayHeadX = null; // 播放线上一帧像素位置（亚像素阈值判断，renderWave 同步）
 
   const PULSE_IDLE = [0.3, 0.7, 1, 0.8, 0.5, 0.9, 0.6, 0.3]; // 静止态正弦包络
-
-  // ---------- 节拍器 ----------
-  let mtrOn = false;        // 开关（store 持久化）
-  let mtrSeqOn = true;      // 拼接序列播放时启用（默认开，设置弹窗可关）
-  let mtrUnit = 0;          // 几分音符（0 = 自动取拍号分母）
-  let mtrVolume = 80;       // 音量 0-200
-  let mtrTone = 'click';    // 音色：click | beep | wood
-  let mtrGain = null;       // 节拍器总线增益 → destination
-  let mtrNextT = null;      // 下一拍网格时间（秒）
-  let mtrNextAccent = false;// 下一拍是否重音（小节首拍）
-  let mtrTimer = null;      // lookahead 调度定时器
-  let mtrLastGrid = null;   // 上次调度的网格时间（拼接原曲时间回退检测）
-  let mtrAxis = 'orig';     // 拍点时间轴：orig（原曲网格）| mix（静音段 mix 轴合成）| silent（静默）
-
-  const MTR_TONES = {
-    click: { type: 'triangle', freq: 1500, accentFreq: 1900, dur: 0.05 }, // 短促「嗒」：重音更高
-    beep: { type: 'sine', freq: 880, accentFreq: 1175, dur: 0.12 },         // 柔和蜂鸣
-    wood: { type: 'triangle', freq: 430, accentFreq: 620, dur: 0.07 },      // 木质敲击
-  };
 
   /** 律动条颜色：读当前主题 accent（缓存；applyTheme 置空后下次重读）。 */
   function pulseColorOf() {
@@ -1120,199 +1669,132 @@
     }
   }
 
-  // ---------- 节拍器（跟随播放，拍点与小节线对齐；独立声源，不写入音频/导出） ----------
-  /** 启动节拍器：从当前播放位置的下一拍开始 lookahead 调度。 */
-  function startMetronome() {
-    if (!mtrOn || mtrTimer) return;
-    if (!state.grid || !state.grid.segments) return; // 无网格 → 无小节线
-    const t0 = currentPlayTime();
-    if (t0 == null) return;
-    const first = MC.metronome.nextClick(state.grid.segments, t0 - 1e-6, mtrUnit);
-    if (!first) return;
-    mtrNextT = first.t;
-    mtrNextAccent = first.accent;
-    mtrLastGrid = t0;
-    mtrAxis = 'orig';
-    if (!mtrGain) {
-      mtrGain = playCtx.createGain();
-      mtrGain.gain.value = (mtrVolume / 100) * 0.5;
-      mtrGain.connect(playCtx.destination);
+  /** 律动条：播放中每帧取分析节点时域数据，8 柱 × 8 点取 RMS 后平滑（快攻慢放，VU 表观感）。 */
+  function onPulse(analyser, data) {
+    analyser.getByteTimeDomainData(data);
+    const targets = new Array(8);
+    for (let i = 0; i < 8; i++) {
+      let sum = 0;
+      for (let j = 0; j < 8; j++) {
+        const v = (data[i * 8 + j] - 128) / 128;
+        sum += v * v;
+      }
+      targets[i] = Math.sqrt(sum / 8); // RMS：比瞬时峰值稳定
     }
-    mtrTimer = setInterval(mtrTick, 25);
+    if (!pulseEnv) pulseEnv = PULSE_IDLE.slice();
+    for (let i = 0; i < 8; i++) {
+      pulseEnv[i] = render.envelopeTrack(pulseEnv[i], targets[i], 0.55, 0.12); // 快攻慢放（VU 表式）
+    }
+    drawBrandPulse(pulseEnv);
   }
 
-  /** 停止节拍器：清调度器（已排程的短音自然衰减，数毫秒内结束）。 */
-  function stopMetronome() {
-    if (mtrTimer) {
-      clearInterval(mtrTimer);
-      mtrTimer = null;
+  /**
+   * 拼接播放（视频源）：画面跟随映射的原曲位置。
+   * 优化：seek 节流（≥90ms 一次）+ 段内平滑（video 已在目标段附近时跳过，
+   * 仅跨段或明显偏离时 seek）——避免每 4 帧无条件 seek 造成解码器繁忙卡顿。
+   */
+  function followVideo(t) {
+    const now = performance.now();
+    const drift = Math.abs(videoEl.currentTime - t);
+    if (now - lastVideoSeek >= followMs && drift > 0.05) {
+      videoEl.currentTime = t;
+      lastVideoSeek = now;
     }
-    mtrNextT = null;
-    mtrAxis = 'orig';
   }
 
-  /** lookahead 调度：提前 ~120ms 排程拍点（拍点按网格时间轴，段内参数随段切换）。 */
-  function mtrTick() {
-    if (!mtrOn || !playing) {
-      stopMetronome();
-      return;
+  /** 播放帧回调（控制器每 2 帧一次）：播放线跟随 + 序列进度条 + 当前段卡片高亮。 */
+  function onPlaybackFrame(t, mixTime) {
+    if (t != null) {
+      const w = playHeadCanvas.clientWidth || playHeadCanvas.width;
+      const x = render.timeToX(t, state.view, w);
+      if (render.playHeadMoved(lastPlayHeadX, x)) {
+        state.playTime = t;
+        render.drawPlayHead(playHeadCanvas, state.view, t);
+        lastPlayHeadX = x;
+      }
     }
-    const segs = state.grid && state.grid.segments;
-    if (!segs || !segs.length) return;
-    const AHEAD = 0.2;
-    const ctx = playCtx;
-    const nowCtx = ctx.currentTime;
-    // 拼接播放：音乐单位静音段在 mix 轴合成拍点（自带 BPM/拍号，与其他段一致的时长语义）
-    if (mixPlaying && state.sequence.length) {
-      const mt = playStartPos + (playCtx.currentTime - playStartCtxTime);
-      const hit = MC.metronome.mixItemAt(state.sequence, mt);
-      if (hit) {
-        const it = hit.item;
-        if (it.silent && (it.unit === 'bar' || it.unit === 'beat')) {
-          // 音乐单位静音段：mix 轴打点（段起点重音，段内小节边界重音）
-          if (mtrAxis !== 'mix') {
-            const f = MC.metronome.nextClickInSilent(it, hit.startMix, mt - 1e-6, mtrUnit);
-            mtrNextT = f ? f.t : null;
-            mtrNextAccent = f ? f.accent : false;
-            mtrAxis = 'mix';
-          }
-          while (mtrNextT != null && mtrNextT < mt + AHEAD) {
-            if (mtrNextT + 0.005 >= mt) {
-              mtrSchedule(mtrNextAccent, Math.max(nowCtx + 0.01, nowCtx + (mtrNextT - mt)));
-            }
-            const n = MC.metronome.nextClickInSilent(it, hit.startMix, mtrNextT, mtrUnit);
-            // 防御浮点边界：拍点必须严格前进（否则终止，防死循环）
-            if (!n || n.t <= mtrNextT + 1e-9) {
-              mtrNextT = null;
-              break;
-            }
-            mtrNextT = n.t;
-            mtrNextAccent = n.accent;
-          }
-          return;
+    // 拼接播放：进度条跟随 + 定位当前段高亮（成片采样布局；重叠区归进入段）
+    if (mixTime != null && state.sequence.length) {
+      updateSeqProgress(mixTime);
+      const tl = player.getMixTimeline();
+      const spans = tl.layout.spans;
+      const sample = Math.round(mixTime * state.sampleRate);
+      let index = -1;
+      for (let i = 0; i < spans.length; i++) {
+        const end = i + 1 < spans.length ? spans[i + 1].at : tl.layout.totalSamples;
+        if (sample < end) { index = i; break; }
+      }
+      const segId = index >= 0
+        ? (tl.parts[index] && tl.parts[index].id != null
+          ? tl.parts[index].id
+          : (state.sequence[index] ? state.sequence[index].id : null))
+        : null;
+      if (mixView) mixView.setPlayhead(sample >= 0 && sample <= tl.layout.totalSamples ? sample : null);
+      if (segId !== playingSeqId) {
+        const prevId = playingSeqId;
+        playingSeqId = segId;
+        ui.setPlayingCard(seqList, playingSeqId, prevId);
+      }
+    }
+  }
+
+  // ---------- 播放控制器（阶段 4：src/player.js） ----------
+  // 播放私有状态（源节点、上下文起始时间、断点、混音缓存、分析节点）与节拍器调度都在控制器内；
+  // 这里只注入工作区状态、领域函数与显示回调，文案与 DOM 全部留在本文件。
+  const player = MC.player.createPlayer({
+    state: state,
+    sequence: seq,
+    renderMix: exp.renderMix,
+    layoutMix: exp.layoutMix,
+    renderChannels: MC.tracks.renderChannels,
+    getTracks: currentTracks,
+    loadSettings: () => store.loadGlobalSettings(),
+    metronome: MC.metronome,
+    isInvalid: anyInvalid,
+    hooks: {
+      onLabels: (kind) => {
+        if (kind === 'idle') {
+          btnPlay.textContent = T('wave.play');
+          btnPlaySeq.textContent = T('wave.playSeq');
+        } else if (kind === 'original') {
+          btnPlay.textContent = T('wave.pause');
+        } else if (kind === 'sequence') {
+          btnPlaySeq.textContent = T('wave.pauseSeq');
         }
-        if (it.silent) {
-          // 时间单位静音段：无节拍语义，静默（保持 mix 轴状态，结束段后重同步）
-          mtrAxis = 'silent';
-          return;
+      },
+      onSyncButtons: syncPlayButtons,
+      onRenderWave: renderWave,
+      onRenderAll: renderAll,
+      onPlaybackFrame: onPlaybackFrame,
+      onVideoFollow: followVideo,
+      onPulse: onPulse,
+      onPulseIdle: () => drawBrandPulse(PULSE_IDLE),
+      onTransportReset: () => {
+        if (playingSeqId !== null) {
+          playingSeqId = null;
+          renderAll();
         }
-      }
-    }
-    // 原曲轴（普通音乐段/原曲播放）：网格拍点
-    const nowGrid = currentPlayTime();
-    if (nowGrid == null) return;
-    if (mtrAxis !== 'orig') {
-      // 从静音段模式切回：重同步拍点游标
-      const f = MC.metronome.nextClick(segs, nowGrid - 1e-6, mtrUnit);
-      mtrNextT = f ? f.t : null;
-      mtrNextAccent = f ? f.accent : false;
-      mtrAxis = 'orig';
-    } else if (MC.metronome.shouldResync(mtrLastGrid, nowGrid)) {
-      // 拼接播放：重复段后原曲时间大幅回退 → 拍点游标重同步（否则节拍器静默）
-      const f = MC.metronome.nextClick(segs, nowGrid - 1e-6, mtrUnit);
-      mtrNextT = f ? f.t : null;
-      mtrNextAccent = f ? f.accent : false;
-    }
-    mtrLastGrid = nowGrid;
-    while (mtrNextT != null && mtrNextT < nowGrid + AHEAD) {
-      if (mtrNextT + 0.005 >= nowGrid) {
-        // 排程时间不早于当前（调度积压/seek 时避免 setValueAtTime(过去) 造成瞬时静音）
-        mtrSchedule(mtrNextAccent, Math.max(nowCtx + 0.01, nowCtx + (mtrNextT - nowGrid)));
-      }
-      const n = MC.metronome.nextClick(segs, mtrNextT, mtrUnit);
-      // 防御浮点边界：拍点必须严格前进（否则终止，防死循环）
-      if (!n || n.t <= mtrNextT + 1e-9) {
-        mtrNextT = null;
-        break;
-      }
-      mtrNextT = n.t;
-      mtrNextAccent = n.accent;
-    }
-  }
-
-  /** 播放一个节拍音色：osc + 短促指数衰减包络；重音更高频、更响。 */
-  function mtrSchedule(accent, ctxT) {
-    const t = MTR_TONES[mtrTone] || MTR_TONES.click;
-    const osc = playCtx.createOscillator();
-    const g = playCtx.createGain();
-    osc.type = t.type;
-    osc.frequency.value = accent ? t.accentFreq : t.freq;
-    const amp = accent ? 1.0 : 0.8; // 重音靠音高区分（更高频），响度差异克制
-    g.gain.setValueAtTime(amp, ctxT);
-    g.gain.exponentialRampToValueAtTime(0.001, ctxT + t.dur);
-    osc.connect(g);
-    g.connect(mtrGain);
-    osc.start(ctxT);
-    osc.stop(ctxT + t.dur + 0.02);
-  }
-
-  /** 应用节拍器设置（弹窗保存回调）：音量改动即时作用于总线增益。 */
-  function applyMtrSettings(s) {
-    if (s.unit != null) mtrUnit = s.unit;
-    if (s.volume != null) mtrVolume = s.volume;
-    if (s.tone != null) mtrTone = s.tone;
-    if (s.seqOn != null) mtrSeqOn = !!s.seqOn;
-    if (mtrGain) mtrGain.gain.value = (mtrVolume / 100) * 0.5;
-  }
-
-  /** 确保律动分析节点存在（fftSize 128 → frequencyBinCount 64，供 8 柱 × 8 点采样）。 */
-  function ensureAnalyser() {
-    if (!playAnalyser) {
-      playAnalyser = playCtx.createAnalyser();
-      playAnalyser.fftSize = 128;
-      pulseData = new Uint8Array(playAnalyser.frequencyBinCount);
-    }
-    return playAnalyser;
-  }
+      },
+      onEnded: () => status(T('status.playEnd')),
+      onPreviewEnded: () => status(T('status.previewEnd')),
+    },
+    video: {
+      ready: () => !!videoEl.src,
+      time: () => videoEl.currentTime,
+      ended: () => videoEl.ended,
+      setTime: (t) => { videoEl.currentTime = t; },
+      play: () => videoEl.play(),
+      pause: () => videoEl.pause(),
+    },
+  });
 
   /** 暂停：停止播放但保留断点（playPos / mixPos），下次「播放」从断点继续。 */
   function pausePlay() {
-    if (!playing) {
-      // 未播放时也清理播放线等残留
-      state.playTime = null;
-      renderWave();
-      return;
-    }
-    // 拼接播放暂停：记录拼接时间轴断点
-    if (mixPlaying && playCtx && playSource) {
-      mixPos = playStartPos + (playCtx.currentTime - playStartCtxTime);
-    }
-    playing = false;
-    mixPlaying = false;
-    btnPlay.textContent = T('wave.play');
-    btnPlaySeq.textContent = T('wave.playSeq');
-    if (playTimer) {
-      clearTimeout(playTimer);
-      playTimer = null;
-    }
-    if (playSource) {
-      // 手动停止前清空 onended：stop() 触发的 onended 是异步的，若后续立即
-      // 重新播放（如进度条 seek），旧 source 的 onended 会在 mixPlaying 已
-      // 恢复 true 后执行，误杀新播放（表现为点击进度条后立即“试听结束”）
-      playSource.onended = null;
-      try {
-        playSource.stop();
-      } catch (e) {
-        /* 已停止则忽略 */
-      }
-      playSource.disconnect();
-      playSource = null;
-    }
-    // 视频源：暂停画面（音频源已在上方 stop；视频与音频由统一按钮控制，音画同步）
-    if (state.kind === 'video') {
-      videoEl.pause();
-    }
-    state.playTime = null;
-    renderWave();
-    syncPlayButtons();
-    stopMetronome();
-    if (playAnalyser) {
-      try { playAnalyser.disconnect(); } catch (e) { /* 已断开则忽略 */ }
-    }
+    player.pause();
   }
 
   /** 播放按钮状态：活动的播放按钮高亮，另一播放入口弱化（视觉区分当前播放源）。 */
-  function syncPlayButtons() {
+  function syncPlayButtons(playing, mixPlaying) {
     btnPlay.classList.toggle('playing', playing && !mixPlaying);
     btnPlaySeq.classList.toggle('playing', mixPlaying);
     btnPlay.classList.toggle('dimmed', mixPlaying);
@@ -1321,17 +1803,8 @@
 
   /** 停止：暂停并把播放位置重置（原曲回标记点、拼接回序列开头）。 */
   function stopPlay() {
-    pausePlay();
-    if (playAnalyser) { try { playAnalyser.disconnect(); } catch (e) { /* 已断开则忽略 */ } }
-    playAnalyser = null; // 停止后释放分析节点（恢复播放时由 ensureAnalyser 重建）
-    drawBrandPulse(PULSE_IDLE); // 律动条恢复静态波形
-    state.playPos = state.cursorPos != null ? state.cursorPos : 0;
-    mixPos = 0;
-    if (playingSeqId !== null) {
-      playingSeqId = null;
-      renderAll();
-    }
-    lastSeqPlay = false;
+    player.stop();
+    if (mixView) mixView.setPlayhead(null);
     status(T('status.stopped')); // 手动停止后状态栏如实显示（自然结束路径随后覆盖）
   }
 
@@ -1351,7 +1824,7 @@
       openSettings(); // 还未设置网格：与波形提示「点击设置节拍」一致，直接打开设置
       return;
     }
-    if (playing) pausePlay();
+    if (player.isPlaying()) pausePlay();
     state.cursorPos = t;
     state.playPos = t;
     updateQuickBar();
@@ -1361,227 +1834,30 @@
 
   /** 统一播放按钮：播放中点击 = 暂停（保留断点）；未播放 = 从当前播放位置（断点或标记点）开始。 */
   function playOriginal() {
-    if (!state.file) return;
-    if (playing) {
-      pausePlay();
+    const r = player.playOriginal();
+    if (r.action === 'paused') {
       status(T('status.paused'));
-      return;
+    } else if (r.action === 'playing') {
+      status(T('status.playFrom', { pos: posDesc(r.from) }));
     }
-    pausePlay(); // 清理残留但不重置播放位置
-    const t = state.playPos != null ? state.playPos : state.cursorPos != null ? state.cursorPos : 0;
-    playing = true;
-    lastSeqPlay = false;
-    btnPlay.textContent = T('wave.pause');
-    syncPlayButtons();
-    if (state.kind === 'video' && videoEl.src) {
-      playVideoSegment(t, state.duration, () => {
-        stopPlay();
-        status(T('status.playEnd'));
-      });
-    } else if (state.audioBuffer) {
-      playAudioSegment(t, state.duration, () => {
-        stopPlay();
-        status(T('status.playEnd'));
-      });
-    } else {
-      return;
-    }
-    status(T('status.playFrom', { pos: posDesc(t) }));
-    startMetronome();
   }
 
-  function playAudioSegment(start, end, onEnd) {
-    if (!state.audioBuffer) return;
-    if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const src = playCtx.createBufferSource();
-    src.buffer = state.audioBuffer;
-    src.connect(ensureAnalyser());
-    playAnalyser.connect(playCtx.destination);
-    src.start(0, start, end - start);
-    playSource = src;
-    playStartCtxTime = playCtx.currentTime;
-    playStartPos = start;
-    playTimer = setTimeout(onEnd, (end - start) * 1000 + 80);
-    tickProgress();
+  /** 序列播放结果 → 状态栏（控制器只回动作；文案与播报留在装配层）。 */
+  function applyPlayResult(r) {
+    switch (r.action) {
+      case 'empty': status(T('status.seqEmpty')); break;
+      case 'invalid': status(T('status.seqInvalid'), 'warn'); break;
+      case 'paused': status(T('status.pausedSeq')); break;
+      case 'noTrack': status(T('status.noTrack')); break;
+      case 'nothing': status(T('status.nothingToPlay')); break;
+      case 'playing': status(T('status.playingSeq')); break;
+      default: break;
+    }
   }
 
-  function playVideoSegment(start, end, onEnd) {
-    videoEl.currentTime = start;
-    videoEl.play();
-    playStartPos = start;
-    const check = () => {
-      if (!playing) return;
-      if (videoEl.currentTime >= end || videoEl.ended) {
-        videoEl.pause();
-        onEnd();
-      } else {
-        playTimer = setTimeout(check, 100);
-      }
-    };
-    playTimer = setTimeout(check, 100);
-    tickProgress();
-  }
-  /** 拼接时间轴 → 原曲时间（播放线显示用）。静音段无原曲区间：播放线冻结在静音前位置。 */
-  function mixToOriginalTime(mt) {
-    const items = state.sequence;
-    let acc = 0;
-    let lastT = 0;
-    for (const it of items) {
-      const d = seq.itemDuration(it);
-      if (mt < acc + d) return it.silent ? lastT : it.startTime + (mt - acc);
-      acc += d;
-      if (!it.silent) lastT = it.endTime;
-    }
-    const last = items[items.length - 1];
-    return last ? (last.silent ? lastT : last.endTime) : 0;
-  }
-
-  function currentPlayTime() {
-    if (mixPlaying) {
-      const mt = playStartPos + (playCtx.currentTime - playStartCtxTime);
-      return mixToOriginalTime(mt);
-    }
-    if (state.kind === 'video') return videoEl.currentTime;
-    if (playCtx && playSource) return playStartPos + (playCtx.currentTime - playStartCtxTime);
-    return null;
-  }
-
-  let tickFrame = 0;
-  let lastVideoSeek = 0;
-  let lastPlayHeadX = null;
-  function tickProgress() {
-    if (!playing) return;
-    if (playAnalyser) {
-      playAnalyser.getByteTimeDomainData(pulseData);
-      const targets = new Array(8);
-      for (let i = 0; i < 8; i++) {
-        let sum = 0;
-        for (let j = 0; j < 8; j++) {
-          const v = (pulseData[i * 8 + j] - 128) / 128;
-          sum += v * v;
-        }
-        targets[i] = Math.sqrt(sum / 8); // RMS：比瞬时峰值稳定
-      }
-      if (!pulseEnv) pulseEnv = PULSE_IDLE.slice();
-      for (let i = 0; i < 8; i++) {
-        pulseEnv[i] = render.envelopeTrack(pulseEnv[i], targets[i], 0.55, 0.12); // 快攻慢放（VU 表式）
-      }
-      drawBrandPulse(pulseEnv);
-    }
-    tickFrame++;
-    if (tickFrame % 2 === 0) {
-      const t = currentPlayTime();
-      if (t != null) {
-        state.playPos = t; // 播放位置跟随（暂停时即断点，每 tick 更新保证断点精度）
-        const w = playHeadCanvas.clientWidth || playHeadCanvas.width;
-        const x = render.timeToX(t, state.view, w);
-        if (render.playHeadMoved(lastPlayHeadX, x)) {
-          state.playTime = t;
-          render.drawPlayHead(playHeadCanvas, state.view, t);
-          lastPlayHeadX = x;
-        }
-      }
-      // 拼接播放：进度条跟随 + 定位当前段高亮（按拼接时间轴累计；静音段计入时长）
-      if (mixPlaying && state.sequence.length) {
-        const mt = playStartPos + (playCtx.currentTime - playStartCtxTime);
-        updateSeqProgress(mt);
-        let segId = null;
-        let acc = 0;
-        for (const it of state.sequence) {
-          const d = seq.itemDuration(it);
-          if (mt < acc + d) { segId = it.id; break; }
-          acc += d;
-        }
-        if (segId !== playingSeqId) {
-          const prevId = playingSeqId;
-          playingSeqId = segId;
-          ui.setPlayingCard(seqList, playingSeqId, prevId);
-        }
-      }
-    }
-    // 拼接播放（视频源）：画面跟随映射的原曲位置。
-    // 优化：seek 节流（≥90ms 一次）+ 段内平滑（video 已在目标段附近时跳过，
-    // 仅跨段或明显偏离时 seek）——避免每 4 帧无条件 seek 造成解码器繁忙卡顿。
-    if (mixPlaying && state.kind === 'video' && videoEl.src && tickFrame % 4 === 0) {
-      const t = currentPlayTime();
-      if (t != null) {
-        const now = performance.now();
-        const drift = Math.abs(videoEl.currentTime - t);
-        if (now - lastVideoSeek >= followMs && drift > 0.05) {
-          videoEl.currentTime = t;
-          lastVideoSeek = now;
-        }
-      }
-    }
-    if (playing) requestAnimationFrame(tickProgress);
-  }
-  /** 序列内容不变的拼接结果缓存：命中返回缓存的 AudioBuffer，未命中重新拼接并缓存。 */
-  function getMixBuffer() {
-    const parts = seq.itemsToParts(state.sequence, state.sampleRate);
-    const crossfade = Math.round((store.loadGlobalSettings().crossfadeMs / 1000) * state.sampleRate);
-    const key = JSON.stringify({ parts, crossfade, sr: state.sampleRate });
-    if (mixCache && mixCache.key === key) return mixCache.buffer;
-    const mix = exp.renderMix(state.rawMono, parts, crossfade);
-    if (!mix.length) return null;
-    if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const buf = playCtx.createBuffer(1, mix.length, state.sampleRate);
-    buf.copyToChannel(mix, 0);
-    mixCache = { key, buffer: buf };
-    return buf;
-  }
-  /**
-   * 播放拼接序列：先把各段按顺序拼成连续 buffer（含淡化与 5ms 防爆音交叉），
-   * 再一次性播放——消除逐段 setTimeout 调度与音频节点启动造成的段间间隔。
-   * 播放中再点 = 暂停（保留拼接断点）；停止 = 回到序列开头。
-   */
+  /** 播放拼接序列（播放中再点 = 暂停并保留断点；停止 = 回到序列开头）。 */
   function playSequence() {
-    if (!state.sequence.length) {
-      status(T('status.seqEmpty'));
-      return;
-    }
-    if (anyInvalid()) {
-      status(T('status.seqInvalid'), 'warn');
-      return;
-    }
-    if (mixPlaying) {
-      pausePlay();
-      status(T('status.pausedSeq'));
-      return;
-    }
-    pausePlay(); // 清理残留但不重置拼接断点（暂停后继续从断点；首次 mixPos=0 从头）
-    if (!state.rawMono) {
-      status(T('status.noTrack'));
-      return;
-    }
-    const buf = getMixBuffer();
-    if (!buf) {
-      status(T('status.nothingToPlay'));
-      return;
-    }
-    const src = playCtx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ensureAnalyser());
-    playAnalyser.connect(playCtx.destination);
-    const startOffset = Math.min(mixPos, buf.length / state.sampleRate);
-    src.start(0, startOffset);
-    playSource = src;
-    playStartCtxTime = playCtx.currentTime;
-    playStartPos = startOffset;
-    playing = true;
-    mixPlaying = true;
-    btnPlaySeq.textContent = T('wave.pauseSeq');
-    syncPlayButtons();
-    src.onended = () => {
-      if (mixPlaying) {
-        stopPlay();
-        btnPlaySeq.textContent = T('wave.playSeq');
-        status(T('status.playEnd'));
-      }
-    };
-    tickProgress();
-    lastSeqPlay = true;
-    status(T('status.playingSeq'));
-    if (mtrSeqOn) startMetronome(); // 拼接序列播放：设置里可关闭
+    applyPlayResult(player.playSequence());
   }
 
   // ---------- 导出 ----------
@@ -1625,107 +1901,104 @@
       status(T('status.noTrack'));
       return;
     }
+    // 音频与视频共用同一份有效段列表：空段落不进入 parts/layout，也不出现在视频时间轴
+    const usableSequence = seq.validItems(state.sequence, state.duration || 0);
+    if (state.sequence.length && !usableSequence.length) {
+      status(T('status.noValidSegments'), 'warn');
+      return;
+    }
     status(T('status.rendering'));
+    if (opts.tab === 'audio' && opts.split && !state.sequence.length) {
+      status(T('status.seqEmpty'), 'warn');
+      return;
+    }
     setTimeout(async () => {
       try {
-        // 分段/选区批量导出（A5-5）：逐张序列卡片单独渲染 → ZIP（不再计算整条拼接）
-        if (opts.tab === 'audio' && opts.split) {
-          if (!state.sequence.length) {
-            status(T('status.seqEmpty'), 'warn');
-            return;
-          }
-          let sr = state.sampleRate;
-          if (opts.sampleRate !== 'src') sr = parseInt(opts.sampleRate, 10);
-          const files = [];
-          const base = opts.fileName;
-          for (let i = 0; i < state.sequence.length; i++) {
-            const parts = seq.itemsToParts([state.sequence[i]], state.sampleRate);
-            let seg = exp.renderMix(state.rawMono, parts, 0); // 单段无需交叉淡化
-            if (sr !== state.sampleRate) seg = analysis.resample(seg, state.sampleRate, sr);
-            if (opts.lufsTarget) seg = loudness.normalizeToLufs(seg, sr, opts.lufsTarget).samples;
-            else if (opts.normalize) seg = exp.peakNormalize(seg, opts.peakDb);
-            if (opts.fadeInMs > 0 || opts.fadeOutMs > 0) {
-              seg = exp.applyEdgeFades(seg, sr, opts.fadeInMs, opts.fadeOutMs);
-            }
-            const num = String(i + 1).padStart(2, '0');
-            let buf;
-            let ext;
-            if (opts.format === 'wav') {
-              buf = MC.attachToWav(exp.encodeWav(seg, sr, opts.bitDepth), state.meta || {});
-              ext = '.wav';
-            } else {
-              buf = MC.attachToMp3(exp.encodeMp3(seg, sr, opts.mp3Bitrate), state.meta || {});
-              ext = '.mp3';
-            }
-            files.push({ name: base + '_' + num + ext, data: new Uint8Array(buf) });
-            status(T('status.rendering'));
-            await new Promise((r) => setTimeout(r, 0)); // 让出主线程，避免大序列卡死
-          }
-          exp.downloadBlob(MC.createZip(files), base + '.zip', 'application/zip');
-          status(T('status.exportedZip', { name: base, count: files.length }));
-          return;
-        }
-        const parts = seq.itemsToParts(state.sequence, state.sampleRate);
-        const crossfade = (opts.crossfadeMs / 1000) * state.sampleRate;
-        let mix = exp.renderMix(state.rawMono, parts, crossfade);
-        if (opts.tab === 'audio') {
-          let sr = state.sampleRate;
-          if (opts.sampleRate !== 'src') {
-            sr = parseInt(opts.sampleRate, 10);
-            mix = analysis.resample(mix, state.sampleRate, sr);
-          }
-          if (opts.lufsTarget) {
-            mix = loudness.normalizeToLufs(mix, sr, opts.lufsTarget).samples;
-          } else if (opts.normalize) {
-            mix = exp.peakNormalize(mix, opts.peakDb);
-          }
-          // 首尾淡入淡出（A5-2）：作用在最终拼接结果上，归一化之后做，避免增益破坏斜坡
-          if (opts.fadeInMs > 0 || opts.fadeOutMs > 0) {
-            mix = exp.applyEdgeFades(mix, sr, opts.fadeInMs, opts.fadeOutMs);
-          }
-          const name = opts.fileName;
-          if (opts.format === 'wav') {
-            let buf = exp.encodeWav(mix, sr, opts.bitDepth);
-            buf = MC.attachToWav(buf, state.meta || {});
-            exp.downloadBlob(buf, name + '.wav', 'audio/wav');
-            status(T('status.exportedWav', { name: name }));
-          } else {
-            let buf = exp.encodeMp3(mix, sr, opts.mp3Bitrate);
-            buf = MC.attachToMp3(buf, state.meta || {});
-            exp.downloadBlob(buf, name + '.mp3', 'audio/mpeg');
-            status(T('status.exportedMp3', { name: name }));
-          }
-        } else if (opts.tab === 'video') {
-          // 音轨首尾淡入淡出（A5-2）：画面不做淡化，只作用在混入的音频上
-          const vMix = (opts.fadeInMs > 0 || opts.fadeOutMs > 0)
-            ? exp.applyEdgeFades(mix, state.sampleRate, opts.fadeInMs, opts.fadeOutMs)
-            : mix;
-          await MC.exportVideo({
-            file: state.file,
-            parts,
-            mix: vMix,
-            mixSampleRate: state.sampleRate,
+        // 参数在提交时定稿：payload 带参数副本（pcm 只做结构化克隆，不 transfer），
+        // snapshot 是一份冻结的纯参数记录（不含 PCM/元数据），供回退与诊断
+        const mode = opts.tab === 'video' ? 'video'
+          : (opts.tab === 'majdata' ? 'maj' : (opts.split ? 'split' : 'single'));
+        const jobKind = state.kind;
+        const jobFile = state.file;
+        const sourceRate = state.sampleRate;
+        const parts = mode === 'split' ? null : seq.itemsToParts(usableSequence, sourceRate);
+        const items = mode === 'split'
+          ? usableSequence.map((item) => seq.itemsToParts([item], sourceRate))
+          : null;
+        const crossfadeMs = Math.max(0, Number((store.loadGlobalSettings() || {}).crossfadeMs) || 0);
+        const crossfadeSamples = Math.round((crossfadeMs / 1000) * sourceRate);
+        const layout = parts ? exp.layoutMix(parts, crossfadeSamples) : null;
+        const padDur = mode === 'maj' && opts.padBar ? seq.padBarDuration(state.grid && state.grid.segments) : 0;
+        const payload = {
+          mode,
+          pcm: state.rawMono,
+          tracks: state.tracks.length
+            ? state.tracks.map((t) => ({
+              id: t.id, name: t.name, kind: t.kind, channels: t.channels,
+              sampleRate: t.sampleRate, duration: t.duration,
+              gainDb: t.gainDb, muted: t.muted, solo: t.solo,
+            }))
+            : null,
+          sampleRate: sourceRate,
+          parts,
+          items,
+          crossfadeSamples,
+          padDur,
+          wantMix: mode === 'maj' && jobKind === 'video',
+          opts: {
+            format: opts.format,
+            sampleRate: opts.sampleRate,
+            bitDepth: opts.bitDepth,
+            lufsTarget: opts.lufsTarget,
+            normalize: opts.normalize,
+            peakDb: opts.peakDb,
+            fadeInMs: opts.fadeInMs,
+            fadeOutMs: opts.fadeOutMs,
+            mp3Bitrate: opts.mp3Bitrate,
             fileName: opts.fileName,
-            videoBitrate: opts.videoBitrate,
-            framerate: opts.framerate,
-            maxWidth: opts.maxWidth,
-            maxHeight: opts.maxHeight,
-            audioBitrate: opts.audioBitrate,
-            mute: !!opts.mute,
-            onProgress: (p) => status(T('status.videoRendering', { pct: Math.round(p * 100) })),
-          });
-          status(T('status.videoExported', { name: opts.fileName }));
-        } else {
-          // Majdata：bg.mp4（无声，上限 1080P60）+ track.mp3（44100Hz）
-          // 补空小节：开头插入一小节静音——音轨 padSilenceStart；视频 padStartSec（首帧冻结），保持音画同步
-          const padDur = opts.padBar ? seq.padBarDuration(state.grid && state.grid.segments) : 0;
-          const majMix = padDur > 0 ? exp.padSilenceStart(mix, padDur, state.sampleRate) : mix;
-          if (state.kind === 'video') {
+            baseName: opts.fileName,
+            meta: state.meta || {},
+          },
+        };
+        const res = await exportTasks.submit({
+          kind: 'export',
+          generation: fileGeneration,
+          payload,
+          snapshot: {
+            mode,
+            tab: opts.tab,
+            format: opts.format,
+            sampleRate: opts.sampleRate,
+            bitDepth: opts.bitDepth,
+            lufsTarget: opts.lufsTarget,
+            normalize: !!opts.normalize,
+            peakDb: opts.peakDb,
+            fadeInMs: opts.fadeInMs,
+            fadeOutMs: opts.fadeOutMs,
+            mp3Bitrate: opts.mp3Bitrate,
+            fileName: opts.fileName,
+            crossfadeSamples,
+            padDur,
+            sourceSampleRate: sourceRate,
+            pcmSamples: state.rawMono.length,
+            segments: state.sequence.length,
+          },
+        }).promise;
+        // 取消（关闭弹窗/切文件/新导出顶替）：任务已作废，不下载、不改状态栏
+        if (res.status === 'cancelled' || res.status === 'stale') return;
+        if (res.status === 'failed') throw new Error((res.error && res.error.message) || '导出失败');
+        const out = res.value;
+        if (mode === 'split') {
+          exp.downloadBlob(out.zip, out.baseName + '.zip', 'application/zip');
+          status(T('status.exportedZip', { name: out.baseName, count: out.count }));
+        } else if (mode === 'maj') {
+          if (jobKind === 'video') {
             await MC.exportVideo({
-              file: state.file,
+              file: jobFile,
               parts,
-              mix,
-              mixSampleRate: state.sampleRate,
+              layout,
+              mix: out.mix,
+              mixSampleRate: sourceRate,
               fileName: 'bg',
               videoBitrate: opts.videoBitrate,
               framerate: 60,
@@ -1737,15 +2010,31 @@
               onProgress: (p) => status(T('status.majRendering', { pct: Math.round(p * 100) })),
             });
           }
-          let tMix = analysis.resample(majMix, state.sampleRate, 44100);
-          if (opts.lufsTarget) tMix = loudness.normalizeToLufs(tMix, 44100, opts.lufsTarget).samples;
-          else if (opts.normalize) tMix = exp.peakNormalize(tMix, opts.peakDb);
-          if (opts.fadeInMs > 0 || opts.fadeOutMs > 0) {
-            tMix = exp.applyEdgeFades(tMix, 44100, opts.fadeInMs, opts.fadeOutMs);
-          }
-          const buf = MC.attachToMp3(exp.encodeMp3(tMix, 44100, opts.mp3Bitrate), state.meta || {});
-          exp.downloadBlob(buf, 'track.mp3', 'audio/mpeg');
-          status(state.kind === 'video' ? T('status.majDoneVideo') : T('status.majDoneAudio'));
+          exp.downloadBlob(out.buffer, 'track.mp3', 'audio/mpeg');
+          status(jobKind === 'video' ? T('status.majDoneVideo') : T('status.majDoneAudio'));
+        } else if (mode === 'video') {
+          await MC.exportVideo({
+            file: jobFile,
+            parts,
+            layout,
+            mix: out.mix,
+            mixSampleRate: sourceRate,
+            fileName: opts.fileName,
+            videoBitrate: opts.videoBitrate,
+            framerate: opts.framerate,
+            maxWidth: opts.maxWidth,
+            maxHeight: opts.maxHeight,
+            audioBitrate: opts.audioBitrate,
+            mute: !!opts.mute,
+            onProgress: (p) => status(T('status.videoRendering', { pct: Math.round(p * 100) })),
+          });
+          status(T('status.videoExported', { name: opts.fileName }));
+        } else if (out.format === 'wav') {
+          exp.downloadBlob(out.buffer, opts.fileName + '.wav', 'audio/wav');
+          status(T('status.exportedWav', { name: opts.fileName }));
+        } else {
+          exp.downloadBlob(out.buffer, opts.fileName + '.mp3', 'audio/mpeg');
+          status(T('status.exportedMp3', { name: opts.fileName }));
         }
       } catch (e) {
         const m = (e && e.message) || String(e);
@@ -1792,41 +2081,50 @@
     });
 
     btnOpenFile.addEventListener('click', () => fileInput.click());
+    if (stemInput) {
+      stemInput.addEventListener('change', () => {
+        const files = Array.from(stemInput.files || []);
+        stemInput.value = '';
+        if (files.length) importStems(files);
+      });
+    }
     if (btnHintOpen) btnHintOpen.addEventListener('click', () => fileInput.click()); // 空态引导卡主按钮
     initVideoResizer(); // 视频预览宽度拖拽条（批注 a1）
     btnSettings.addEventListener('click', openSettings);
     btnAutoCut.addEventListener('click', runAutoCut);
-    btnPlay.addEventListener('click', playOriginal);
-    btnPlaySeq.addEventListener('click', () => {
-      if (playing && btnPlaySeq.textContent.includes('⏸')) pausePlay(); // 暂停：保留拼接断点
-      else playSequence();
-    });
-    btnStop.addEventListener('click', stopPlay);
-    // 节拍器：开关（跟随播放，拍点与小节线对齐）+ 设置弹窗
-    if (btnMtr) {
-      btnMtr.addEventListener('click', () => {
-        if (!state.grid || !state.grid.segments) {
-          status(T('metronome.noGrid'), 'warn');
-          return;
-        }
-        mtrOn = !mtrOn;
-        btnMtr.classList.toggle('on', mtrOn);
-        store.saveGlobalSettings({ metronomeOn: mtrOn });
-        if (mtrOn && playing) startMetronome();
-        else if (!mtrOn && !playing) stopMetronome();
-        status(mtrOn ? T('metronome.on') : T('metronome.off'));
-      });
-    }
-    if (btnMtrSet) {
-      btnMtrSet.addEventListener('click', () => {
-        if (typeof MC.metronomeModal !== 'function' && !(MC.metronomeModal && MC.metronomeModal.open)) return;
-        const seg0 = (state.grid && state.grid.segments && state.grid.segments[0]) || null;
-        MC.metronomeModal.open(mtrUnit, mtrVolume, mtrTone, seg0, mtrSeqOn, (s) => {
-          applyMtrSettings(s);
-          store.saveGlobalSettings({ metronomeUnit: s.unit, metronomeVolume: s.volume, metronomeTone: s.tone, metronomeSeqOn: s.seqOn });
-        });
-      });
-    }
+    // 传送控件：播放/暂停/停止/节拍器（事件装配在此，业务与文案在回调里）
+    MC.bindings.bindTransport(
+      { btnPlay, btnPlaySeq, btnStop, btnMtr, btnMtrSet },
+      {
+        onPlayOriginal: playOriginal,
+        onPlaySequence: () => {
+          if (player.isPlaying() && btnPlaySeq.textContent.includes('⏸')) pausePlay(); // 暂停：保留拼接断点
+          else playSequence();
+        },
+        onStop: stopPlay,
+        onMetronomeToggle: () => {
+          const hasLocalTempo = state.sequence.some(it => it.silent && it.unit !== 'sec' && it.bpm > 0);
+          if (!player.metronomeOn() && !state.grid?.segments?.length && !hasLocalTempo) {
+            status(T('metronome.noGrid'), 'warn');
+            return;
+          }
+          const on = !player.metronomeOn();
+          btnMtr.classList.toggle('on', on);
+          store.saveGlobalSettings({ metronomeOn: on });
+          player.setMetronomeOn(on);
+          status(on ? T('metronome.on') : T('metronome.off'));
+        },
+        onMetronomeSettings: () => {
+          if (typeof MC.metronomeModal !== 'function' && !(MC.metronomeModal && MC.metronomeModal.open)) return;
+          const seg0 = (state.grid && state.grid.segments && state.grid.segments[0]) || null;
+          const ms = player.metronomeSettings();
+          MC.metronomeModal.open(ms.unit, ms.volume, ms.tone, seg0, ms.seqOn, (s) => {
+            player.applyMetronomeSettings(s);
+            store.saveGlobalSettings({ metronomeUnit: s.unit, metronomeVolume: s.volume, metronomeTone: s.tone, metronomeSeqOn: s.seqOn });
+          });
+        },
+      }
+    );
     // 快捷微调：BPM/offset 立即生效并重绘
     quickBar.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-q]');
@@ -1897,104 +2195,49 @@
     const btnSilentCancel = $('btnSilentCancel');
     if (silentBpm) silentBpm.placeholder = T('seq.silentBpmPh');
     if (silentMeter) silentMeter.placeholder = T('seq.silentMeterPh');
-    function silentBarDur() {
-      return (60 / silBpmOrDefault()) * silBpbOrDefault();
-    }
-    /** 音乐单位行编辑 → 精确时长派生（单向）。 */
-    function syncSilentFromMus() {
-      const q = parseFloat(silentQty.value);
-      silentQtySec.value = Number.isFinite(q) && q > 0 ? String(+(q * silentBarDur()).toFixed(3)) : '';
-    }
-    /** 精确时长编辑 → 音乐单位派生（单向，按当前 BPM/拍号换算）。 */
-    function syncSilentFromSec() {
-      const q = parseFloat(silentQtySec.value);
-      silentQty.value = Number.isFinite(q) && q > 0 ? String(+(q / silentBarDur()).toFixed(3)) : '';
-    }
-    /** radio 切换：应用当前缓存值到选中语义，另一侧禁用（只读派生随后单向往上更新）。
-     *  deriveFrom='mus' 时以音乐单位为基准派生精确时长（表单初始化用，见 toggleSilentForm）。 */
-    function setSilentModeSection(mode, deriveFrom) {
-      const mus = mode === 'mus';
-      silentQty.disabled = !mus;
-      silentUnit.disabled = !mus;
-      silentQtySec.disabled = mus;
-      if (deriveFrom === 'mus') syncSilentFromMus();
-      else if (mus) syncSilentFromSec();
-      else syncSilentFromMus();
-    }
-    function silBpmOrDefault() {
-      const v = parseFloat(silentBpm.value);
-      if (Number.isFinite(v) && v > 0) return v;
-      const p = silentMusicParams('bar');
-      return p.bpm;
-    }
-    function silBpbOrDefault() {
-      const m = /^\s*(\d{1,2})\s*[/:]\s*(\d{1,2})\s*$/.exec(silentMeter.value || '');
-      if (m) return parseInt(m[1], 10);
-      return silentMusicParams('bar').beatsPerBar;
-    }
-    if (silentMus) silentMus.addEventListener('change', () => setSilentModeSection('mus'));
-    if (silentSec) silentSec.addEventListener('change', () => setSilentModeSection('sec'));
-    if (silentQty) silentQty.addEventListener('input', () => { if (silentMus && silentMus.checked) syncSilentFromMus(); });
-    if (silentQtySec) silentQtySec.addEventListener('input', () => { if (silentSec && silentSec.checked) syncSilentFromSec(); });
+    const silenceEditor = MC.UnitInput.bindLength({
+      mus: silentMus, time: silentSec, bars: silentQty, cells: $('silentCells'), seconds: silentQtySec,
+      unit: silentUnit, cellLabel: $('silentCellsLabel'), badge: $('silentBasis'), fix: $('silentFix'),
+    }, { spec: { unit: 'bar', qty: 1, cells: 0 }, params: silentMusicParams, event: 'input' });
+    silentBpm.addEventListener('input', silenceEditor.refresh);
+    silentMeter.addEventListener('input', silenceEditor.refresh);
     function toggleSilentForm() {
-      const show = silentForm.hidden;
-      silentForm.hidden = !show;
-      if (show) {
-        // 音乐单位不再依赖网格：静音段自带 BPM/拍号（跟随前段 > 网格首段 > 120/4-4）
-        silentMus.checked = true;
-        silentSec.checked = false;
-        // 默认 1 小节：以音乐单位为基准派生精确时长（原先以 1 秒反推小节，154 BPM 下得 0.642）
-        silentQty.value = '1';
-        setSilentModeSection('mus', 'mus');
-        const prev = state.sequence[state.sequence.length - 1];
-        const bpmHint = prev && prev.silent ? prev.bpm
-          : (prev && state.grid && state.grid.segments ? (MC.metronome.segmentAt(state.grid.segments, prev.startTime) || {}).bpm
-            : (state.grid && state.grid.segments ? state.grid.segments[0].bpm : 120));
-        if (silentBpm && bpmHint > 0) silentBpm.value = '';
-        if (silentMeter) silentMeter.value = '';
-        if (silentBpm && bpmHint > 0) silentBpm.title = bpmHint;
+      silentForm.hidden = !silentForm.hidden;
+      if (!silentForm.hidden) {
+        silentBpm.value = silentMeter.value = '';
+        silenceEditor.reset({ unit: 'bar', qty: 1, cells: 0 });
       }
     }
     /** 静音段 BPM/拍号来源链：显式输入 > 前段参数 > 网格 > 默认 120/4-4。 */
-    function silentMusicParams(unit) {
+    function silentMusicParams() {
       const prev = state.sequence[state.sequence.length - 1];
-      let bpm = 120, bpb = 4, ub = 4;
+      let bpm = 120, bpb = 4, ub = 4, res;
       if (prev && prev.silent) {
-        bpm = prev.bpm || 120; bpb = prev.beatsPerBar || 4; ub = prev.beatUnit || 4;
+        bpm = prev.bpm || 120; bpb = prev.beatsPerBar || 4; ub = prev.beatUnit || 4; res = prev.resolution;
       } else if (prev && state.grid && state.grid.segments) {
         const seg = MC.metronome.segmentAt(state.grid.segments, prev.startTime);
-        if (seg) { bpm = seg.bpm; bpb = seg.beatsPerBar; ub = seg.beatUnit; }
+        if (seg) { bpm = seg.bpm; bpb = seg.beatsPerBar; ub = seg.beatUnit; res = seg.resolution; }
       } else if (state.grid && state.grid.segments) {
         const seg = state.grid.segments[0];
-        bpm = seg.bpm; bpb = seg.beatsPerBar; ub = seg.beatUnit;
+        bpm = seg.bpm; bpb = seg.beatsPerBar; ub = seg.beatUnit; res = seg.resolution;
       }
       const bpmIn = parseFloat(silentBpm.value);
       if (Number.isFinite(bpmIn) && bpmIn > 0) bpm = bpmIn;
       const m = /^\s*(\d{1,2})\s*[/:]\s*(\d{1,2})\s*$/.exec(silentMeter.value || '');
-      if (m) { bpb = parseInt(m[1], 10); ub = parseInt(m[2], 10); }
-      return { bpm, beatsPerBar: Math.max(1, bpb), beatUnit: Math.max(1, ub), unit: unit };
+      if (m) { bpb = parseInt(m[1], 10); ub = parseInt(m[2], 10); res = bpb; }
+      return { bpm, beatsPerBar: Math.max(1, bpb), beatUnit: Math.max(1, ub), resolution: res || bpb };
     }
     function confirmSilent() {
-      const mus = silentMus && silentMus.checked;
-      const unit = mus ? silentUnit.value : 'sec';
-      const qty = parseFloat(mus ? silentQty.value : silentQtySec.value);
-      if (!Number.isFinite(qty) || qty <= 0) {
+      const p = silentMusicParams();
+      const spec = silenceEditor.getSpec();
+      const dur = silenceEditor.seconds();
+      if (!(dur > 0) || !Number.isFinite(dur)) {
         status(T('status.manualAddEmpty'), 'warn');
         return;
       }
-      let dur = qty;
-      const p = silentMusicParams(unit);
-      if (unit === 'bar' || unit === 'beat') {
-        const beatDur = 60 / p.bpm;
-        const barDur = beatDur * p.beatsPerBar;
-        dur = qty * (unit === 'bar' ? barDur : beatDur);
-      }
       const item = {
-        id: seq.newId(),
-        silent: true,
-        durationSec: Math.round(dur * 1000) / 1000,
-        unit,
-        qty,
+        id: seq.newId(), silent: true, durationSec: dur, ...spec,
+        resolution: p.resolution,
         bpm: p.bpm,
         beatsPerBar: p.beatsPerBar,
         beatUnit: p.beatUnit,
@@ -2028,7 +2271,7 @@
         maRangeComp = MC.rangeInput.create(maRange, {
           getGrid: () => state.grid,
           value: {
-            mode: 'bars',
+            mode: state.grid ? 'bars' : 'time',
             startBar: state.cursorPos != null ? (seq.timeToBarCell(state.grid, state.cursorPos) || { bar: 1, cell: 1 }).bar : 1,
             startCell: state.cursorPos != null ? (seq.timeToBarCell(state.grid, state.cursorPos) || { cell: 1 }).cell : 1,
             endBar: (seq.timeToBarCell(state.grid, state.cursorPos || 0) || { bar: 1 }).bar,
@@ -2042,41 +2285,11 @@
     function manualAdd() {
       if (!maRangeComp) return;
       const spec = maRangeComp.getSpec();
-      if (!spec || (spec.mode === 'time' ? !(spec.time && spec.time.endSec > spec.time.startSec) : !(spec.bars && spec.bars.endBar >= spec.bars.startBar))) {
+      const item = { id: seq.newId(), ...spec, fadeInMs: 0, fadeOutMs: 0, invalid: false };
+      seq.syncItemTimes(item, state.grid);
+      if (!Number.isFinite(item.startTime) || !Number.isFinite(item.endTime) || item.endTime <= item.startTime) {
         status(T('status.manualAddFailed'), 'warn');
         return;
-      }
-      let item;
-      if (spec.mode === 'time') {
-        item = {
-          id: seq.newId(),
-          mode: 'time',
-          startBar: null,
-          endBar: null,
-          startCell: null,
-          endCell: null,
-          startTime: spec.time.startSec,
-          endTime: spec.time.endSec,
-          fadeInMs: 0,
-          fadeOutMs: 0,
-          invalid: false,
-        };
-        seq.syncItemTimes(item, state.grid); // 派生小节/格显示
-      } else {
-        item = {
-          id: seq.newId(),
-          mode: 'bars',
-          startBar: spec.bars.startBar,
-          startCell: spec.bars.startCell,
-          endBar: spec.bars.endBar,
-          endCell: spec.bars.endCell,
-          startTime: null,
-          endTime: null,
-          fadeInMs: 0,
-          fadeOutMs: 0,
-          invalid: false,
-        };
-        seq.syncItemTimes(item, state.grid);
       }
       const s = item.startTime, e = item.endTime;
       // 空段落拦截：与音频 [0, duration) 完全无重叠（含 [16,100] 起点在曲尾）直接不允许添加
@@ -2128,93 +2341,38 @@
       waveCanvas.width = rect.width;
       waveCanvas.height = rect.height;
       renderWave();
+      renderMixRuler();
     }
     window.addEventListener('resize', fitCanvas);
     setTimeout(fitCanvas, 50);
 
-    // 进度条：点击/拖动定位拼接时间轴
-    // pointerdown 立即定位；pointermove 只更新视觉（避免拖动中反复重建音频）；
-    // pointerup 以最终位置定位。setPointerCapture 对合成事件可能抛错，容错忽略。
-    let progDrag = null;
-    const progPos = (e) => {
-      const rect = seqProgressTrack.getBoundingClientRect();
-      if (!rect.width) return 0;
-      return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    };
-    const progApply = (ratio) => {
-      const total = seq.totalDuration(state.sequence);
-      const mt = ratio * total;
-      updateSeqProgress(mt);
-      seekMix(mt);
-    };
-    // 拖动定位悬浮时间气泡（quadrant clamp 到轨道内）
-    const showTip = (ratio) => {
-      if (!seqProgressTip || !state.sequence.length) return;
-      const total = seq.totalDuration(state.sequence);
-      seqProgressTip.textContent = ui.fmtTime(ratio * total);
-      seqProgressTip.hidden = false;
-      const w = seqProgressTrack.clientWidth;
-      const x = Math.max(18, Math.min(w - 18, ratio * w));
-      seqProgressTip.style.left = x + 'px';
-    };
-    const hideTip = () => { if (seqProgressTip) seqProgressTip.hidden = true; };
-    seqProgressTrack.addEventListener('pointerdown', (e) => {
-      if (!state.sequence.length || anyInvalid()) return;
-      progDrag = { ratio: progPos(e), dragged: false };
-      e.preventDefault();
-      progApply(progDrag.ratio); // 单击即定位
-      showTip(progDrag.ratio);
-      try {
-        seqProgressTrack.setPointerCapture(e.pointerId);
-      } catch (err) {
-        /* 合成事件无活动指针：忽略 */
+    // 进度条：点击/拖动定位拼接时间轴（指针交互装配在 bindings.js，定位走 seekMix）
+    MC.bindings.bindProgress(
+      { track: seqProgressTrack, tip: seqProgressTip },
+      {
+        canSeek: () => !!state.sequence.length && !anyInvalid(),
+        hasSequence: () => !!state.sequence.length,
+        total: () => player.getMixDuration(),
+        fmt: ui.fmtTime,
+        onPreview: (mt) => updateSeqProgress(mt),
+        onSeek: (mt) => seekMix(mt),
       }
-    });
-    seqProgressTrack.addEventListener('pointermove', (e) => {
-      if (!progDrag) return;
-      progDrag.dragged = true;
-      progDrag.ratio = progPos(e);
-      // 拖动中只更新视觉，避免反复重建音频；松手时统一定位
-      const total = seq.totalDuration(state.sequence);
-      updateSeqProgress(progDrag.ratio * total);
-      showTip(progDrag.ratio);
-    });
-    seqProgressTrack.addEventListener('pointerup', (e) => {
-      hideTip();
-      if (!progDrag) return;
-      const ratio = progPos(e);
-      const dragged = progDrag.dragged;
-      progDrag = null;
-      // 单击（无 move）→ down 已定位，不重复重建；拖动 → 以最终位置定位
-      if (dragged) progApply(ratio);
-    });
-    seqProgressTrack.addEventListener('pointercancel', () => {
-      hideTip();
-      progDrag = null;
-    });
+    );
 
-    // 快捷键：空格播放/暂停、Esc 关闭弹窗、←/→ 平移视口、Ctrl/Cmd+Z 撤销
-    document.addEventListener('keydown', (e) => {
-      const tag = (e.target && e.target.tagName) || '';
-      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target && e.target.isContentEditable;
-      if (typing) return; // 输入框聚焦时不触发
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
-        e.preventDefault();
-        doUndo();
-        return;
-      }
-      if (e.code === 'Space') {
-        e.preventDefault();
-        if (mixPlaying || playing) {
-          const wasSeq = mixPlaying;
+    // 快捷键入口：空格播放/暂停、Esc 关闭弹窗、←/→ 平移视口、Ctrl/Cmd+Z 撤销
+    MC.bindings.bindKeyboard(document, {
+      onSpace: () => {
+        if (player.isMixPlaying() || player.isPlaying()) {
+          const wasSeq = player.isMixPlaying();
           pausePlay();
           status(wasSeq ? T('status.pausedSeq') : T('status.paused'));
-        } else if (lastSeqPlay && state.sequence.length) {
+        } else if (player.lastSeqPlay() && state.sequence.length) {
           playSequence(); // 恢复拼接播放（从暂停断点继续）
         } else {
           playOriginal();
         }
-      } else if (e.key === 'Escape') {
+      },
+      onEscape: () => {
         // 各弹窗体系分别关闭：modal.js 铺平导出为 MC.open/MC.close（无 MC.modal）；
         // 高级设置挂在 MC.settings（footer.js 同源调用 openAdvanced）；页脚自建
         // overlay 按 id 移除，避免通用遍历误删持久化节点
@@ -2227,17 +2385,20 @@
         manualForm.hidden = true;
         const footOverlay = document.getElementById('readmeOverlay') || document.getElementById('easterEggOverlay');
         if (footOverlay) footOverlay.remove();
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      },
+      onPan: (dir) => {
         const view = state.view || { start: 0, end: 1 };
         const span = view.end - view.start;
-        const dt = (e.key === 'ArrowLeft' ? -1 : 1) * span * 0.1;
+        const dt = dir * span * 0.1;
         const d = state.duration || 1;
         const minS = Math.min(0, d - span);
         const maxS = Math.max(0, d - span);
         const start = Math.max(minS, Math.min(maxS, view.start + dt));
         state.view = { start, end: start + span };
         renderWave();
-      }
+      },
+      onUndo: doUndo,
+      onRedo: doRedo,
     });
 
     MC.metaModal.init({
@@ -2252,14 +2413,17 @@
 
     // 节拍器初始设置（store 持久化），同按钮态
     const gs0 = store.loadGlobalSettings();
-    mtrOn = !!gs0.metronomeOn;
-    mtrSeqOn = gs0.metronomeSeqOn !== false;
-    mtrUnit = gs0.metronomeUnit || 0;
-    mtrVolume = gs0.metronomeVolume != null ? gs0.metronomeVolume : 80;
-    mtrTone = gs0.metronomeTone || 'click';
-    if (btnMtr) btnMtr.classList.toggle('on', mtrOn);
+    player.configureMetronome({
+      on: !!gs0.metronomeOn,
+      seqOn: gs0.metronomeSeqOn !== false,
+      unit: gs0.metronomeUnit || 0,
+      volume: gs0.metronomeVolume != null ? gs0.metronomeVolume : 80,
+      tone: gs0.metronomeTone || 'click',
+    });
+    if (btnMtr) btnMtr.classList.toggle('on', player.metronomeOn());
 
     drawBrandPulse(PULSE_IDLE); // 品牌律动条初始静态波形
+    refreshMixView();
     document.title = T('app.title');
     MC.i18n.applyStatic(); // 静态文字按 strings.json 填充（data-i18n）
     status(T('status.dragToStart'));

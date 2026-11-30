@@ -13,12 +13,12 @@
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('./musicTime.js'));
   } else {
     global.MC = global.MC || {};
-    Object.assign(global.MC, factory());
+    Object.assign(global.MC, factory(global.MC.musicTime));
   }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, function (musicTime) {
   'use strict';
 
   const DEFAULT_ANALYSIS_SR = 22050;
@@ -486,7 +486,7 @@
     }
     // 全空小节下界：offset 负值不能超过首段一个小节长（首小节必须与音频重叠）
     const f0 = segments[0];
-    if (f0 && f0.bpm > 0 && offset <= -(60 / f0.bpm) * (f0.beatsPerBar || 4)) {
+    if (f0 && f0.bpm > 0 && offset <= -musicTime.barSeconds(f0.bpm, f0.beatsPerBar || 4, f0.beatUnit)) {
       throw new Error('buildGrid: offset 负值不能超过一个小节长度（首小节将与音频完全无重叠）');
     }
     let t = offset;
@@ -502,39 +502,27 @@
       if (!bpm || bpm <= 0 || !beatsPerBar || beatsPerBar <= 0) {
         throw new Error('buildGrid: 第 ' + (i + 1) + ' 段的 bpm 与拍号必须为正数');
       }
-      const beatDur = 60 / bpm;
-      const barDur = beatDur * beatsPerBar;
+      const beatDur = musicTime.beatSeconds(bpm, seg.beatUnit);
+      const barDur = musicTime.barSeconds(bpm, beatsPerBar, seg.beatUnit);
       // 网格分辨率：每小节线数（默认 = 拍号分子，即每拍一条线）
       const resolution = seg.resolution || seg.subdivision * (seg.beatsPerBar || 4) || beatsPerBar;
-      // 段时长：小节数优先，其次显式时长
-      let segDur;
-      if (seg.bars) {
-        segDur = seg.bars * barDur;
-      } else if (seg.durationSec != null) {
-        segDur = seg.durationSec;
-      } else {
-        throw new Error('buildGrid: 第 ' + (i + 1) + ' 段需指定小节数或时长');
+      const segDur = musicTime.segmentSeconds(seg);
+      if (!Number.isFinite(barDur) || !Number.isFinite(segDur) || !Number.isInteger(resolution) || resolution <= 0) {
+        throw new Error('buildGrid: 第 ' + (i + 1) + ' 段需指定有效的拍号、分辨率与段长');
       }
-      const start = t;
-      const end = t + segDur;
+      const start = t, end = t + segDur;
       const segBars = [];
-      const nBars = seg.bars || Math.max(1, Math.ceil(segDur / barDur));
-      // 相邻小节精确衔接：下一小节起点 = 当前小节终点（同一累积值），
-      // 避免 start + b*barDur（乘法链）与 s + barDur（加法链）的浮点差导致
-      // 起点时间戳被上一小节末尾吞掉（如 7.1 显示成 6.4）
-      let s = start;
-      for (let b = 0; b < nBars && s < duration - 1e-9; b++) {
-        // 小节截断：不生成与音频完全无重叠的小节（含负起点首小节 = 部分重叠允许；
-        // 末小节 endTime 保留完整小节长，超长部分由导出/播放补静音）
-        const e = Math.min(s + barDur, end);
-        segBars.push({ barNumber, startTime: s, endTime: e });
-        barNumber++;
-        s = e;
-      }
-      // 拍线（含细分）
-      const step = barDur / resolution;
-      for (let bt = start; bt < end + 1e-6; bt += step) {
-        if (bt >= 0 && bt < duration) beatTimes.push(bt);
+      const tolerance = 8 * Number.EPSILON * Math.max(1, Math.abs(end));
+      for (let b = 0; ; b++) {
+        const s = start + b * barDur;
+        if (s >= end - tolerance || s >= duration - tolerance) break;
+        const next = start + (b + 1) * barDur;
+        const e = next >= end - tolerance ? end : next;
+        const cellEdges = musicTime.cellEdges(s, e, barDur, resolution);
+        segBars.push({ barNumber: barNumber++, startTime: s, endTime: e, cellEdges });
+        for (const bt of cellEdges) {
+          if (bt >= 0 && bt < duration && bt !== beatTimes[beatTimes.length - 1]) beatTimes.push(bt);
+        }
       }
       outSegments.push({
         index: i,
@@ -565,26 +553,24 @@
    * @param {number} duration 音频总时长
    * @returns {Array} 补齐长度后的段定义
    */
-  function resolveSegments(segs, duration) {
+  function resolveSegments(segs, duration, offset = 0) {
     if (!Array.isArray(segs) || !segs.length) {
       throw new Error('至少需要一个段落');
     }
     const out = [];
-    let t = 0;
+    let t = offset;
     for (let i = 0; i < segs.length; i++) {
       const s = segs[i];
       if (!s.bpm || s.bpm <= 0) {
         throw new Error('第 ' + (i + 1) + ' 段未填写 BPM');
       }
-      const beatDur = 60 / s.bpm;
-      const barDur = beatDur * s.beatsPerBar;
+      const barDur = musicTime.barSeconds(s.bpm, s.beatsPerBar, s.beatUnit);
       let resolved;
-      if (s.bars && s.bars > 0) {
-        resolved = Object.assign({}, s, { bars: s.bars });
-        t += s.bars * barDur;
-      } else if (s.durationSec != null && s.durationSec >= 0) {
-        resolved = Object.assign({}, s, { durationSec: s.durationSec });
-        t += s.durationSec;
+      if (s.bars != null || s.cells != null || s.durationSec != null) {
+        const length = musicTime.segmentSeconds(s);
+        if (!Number.isFinite(length)) throw new Error('第 ' + (i + 1) + ' 段长度无效');
+        resolved = Object.assign({}, s);
+        t += length;
       } else if (i === segs.length - 1) {
         // 最后一段无长度 → 延伸至末尾
         const remaining = Math.max(0, duration - t);
@@ -602,7 +588,7 @@
    * 单段便捷包装：以一段 bpm/拍号生成网格（旧接口兼容）。
    */
   function buildSimpleGrid(bpm, beatsPerBar, offset, duration, resolution) {
-    const segs = resolveSegments([{ bpm, beatsPerBar }], duration);
+    const segs = resolveSegments([{ bpm, beatsPerBar, resolution }], duration, offset);
     return buildGrid({ segments: segs, offset, duration });
   }
 
@@ -721,10 +707,10 @@
    * @param {number} [epsilon=0.001]
    * @returns {number} 提前一小节后的 offset（秒，保留 3 位小数）
    */
-  function padBarOffset(onset, bpm, beatsPerBar = 4, epsilon = 0.001) {
+  function padBarOffset(onset, bpm, beatsPerBar = 4, beatUnit = 4, epsilon = 0.001) {
     const beats = beatsPerBar || 4;
     if (!(bpm > 0) || !isFinite(onset)) return onset;
-    const barDur = (60 / bpm) * beats;
+    const barDur = musicTime.barSeconds(bpm, beats, beatUnit);
     let out = onset - barDur;
     if (out <= -barDur) out = -barDur + epsilon;
     return Math.round(out * 1000) / 1000;

@@ -234,3 +234,65 @@ test('padBarDuration: 补充空小节取网格首段时长，无网格回退默�
   // 自定义回退值生效
   assert.equal(S.padBarDuration([], 3.5), 3.5);
 });
+
+test('itemToPart: 片段增益/双架 EQ/接缝随段进入 parts（样本取整）', () => {
+  const p = S.itemToPart({
+    startTime: 1.234,
+    endTime: 3.456,
+    fadeInMs: 30,
+    fadeOutMs: 12,
+    gainDb: 3.5,
+    lowDb: -2,
+    highDb: 4,
+    joinMs: 30,
+  }, 22050);
+  assert.equal(p.start, Math.round(1.234 * 22050));
+  assert.equal(p.end, Math.round(3.456 * 22050));
+  assert.equal(p.fadeIn, Math.round(0.03 * 22050));
+  assert.equal(p.fadeOut, Math.round(0.012 * 22050));
+  assert.equal(p.gainDb, 3.5);
+  assert.equal(p.lowDb, -2);
+  assert.equal(p.highDb, 4);
+  assert.equal(p.joinSamples, Math.round(0.03 * 22050));
+
+  const inherited = S.itemToPart({ startTime: 0, endTime: 2, joinMs: null }, 1000);
+  assert.equal(inherited.joinSamples, undefined, 'null 接缝交给布局继承全局');
+  assert.equal(inherited.gainDb, 0);
+  assert.equal(inherited.lowDb, 0);
+  assert.equal(inherited.highDb, 0);
+});
+
+test('itemToPart: 静音段也携带接缝与 DSP（0 时长仍有合法样本区间）', () => {
+  const p = S.itemToPart({ silent: true, durationSec: 1.5, gainDb: 0, joinMs: 0 }, 1000);
+  assert.equal(p.silent, true);
+  assert.equal(p.start, 0);
+  assert.equal(p.end, 1500);
+  assert.equal(p.joinSamples, 0);
+});
+
+test('validItems: 非首位反向段被剔除，正常段保序保留', () => {
+  const items = [
+    { startTime: 5, endTime: 3 },
+    { startTime: 0.2, endTime: 1.2 },
+    { startTime: 2.2, endTime: 3.2 },
+  ];
+  const out = S.validItems(items, 4);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out.map((it) => [it.startTime, it.endTime]), [[0.2, 1.2], [2.2, 3.2]]);
+});
+
+test('validItems: 全无效返回空，部分越界与静音段按既有语义保留', () => {
+  assert.deepEqual(S.validItems([{ startTime: 5, endTime: 3 }, { startTime: 2, endTime: 2 }], 4), []);
+  // 部分越界合法（渲染补零）：负起点、超出末尾
+  const clipped = S.validItems([
+    { startTime: -0.5, endTime: 1 },
+    { startTime: 3.5, endTime: 6 },
+  ], 4);
+  assert.equal(clipped.length, 2);
+  // 完全落在音频之外 / 零时长静音段无效
+  assert.deepEqual(S.validItems([
+    { startTime: 4, endTime: 6 },
+    { silent: true, durationSec: 0 },
+  ], 4), []);
+  assert.equal(S.validItems([{ silent: true, durationSec: 1 }], 4).length, 1);
+});

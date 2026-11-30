@@ -15,7 +15,7 @@
  * 交互规则：
  *   - 码率「档位+数字框」双轨：选档填值；手输合法 → 切「自定义」；越界标红、
  *     blur 回填档位值；
- *   - 交叉淡化预填全局高级设置 crossfadeMs（MC.loadGlobalSettings，store.js
+ *   - 交叉淡化只读展示工作台全局设置 crossfadeMs（MC.loadGlobalSettings，store.js
  *     铺平挂载到 MC 顶层，无 MC.store）；
  *   - 「导出」按当前激活 Tab 组装 opts 回调 onExport。
  */
@@ -116,9 +116,7 @@
                   <option value="-23">-23 LUFS</option>
                 </select>
               </label>
-              <label>${T('export.crossfade')}
-                <input id="aCrossfade" type="number" min="0" max="1000" step="5" value="10" /> ms
-              </label>
+              <p class="exp-inherit">${T('export.crossfadeInherit')}<span class="exp-inherit-ms">30</span> ${T('export.crossfadeUnit')}</p>
               <label>${T('export.fadeIn')}
                 <input id="aFadeIn" type="number" min="0" max="10000" step="10" value="0" /> ms
               </label>
@@ -173,9 +171,7 @@
               <label class="exp-check">
                 <input id="vAudio" type="checkbox" checked /> ${T('export.includeAudio')}
               </label>
-              <label>${T('export.crossfade')}
-                <input id="vCrossfade" type="number" min="0" max="1000" step="5" value="10" /> ms
-              </label>
+              <p class="exp-inherit">${T('export.crossfadeInherit')}<span class="exp-inherit-ms">30</span> ${T('export.crossfadeUnit')}</p>
               <label>${T('export.fadeIn')}
                 <input id="vFadeIn" type="number" min="0" max="10000" step="10" value="0" /> ms
               </label>
@@ -229,9 +225,7 @@
                   <option value="-23">-23 LUFS</option>
                 </select>
               </label>
-              <label>${T('export.crossfade')}
-                <input id="mCrossfade" type="number" min="0" max="1000" step="5" value="10" /> ms
-              </label>
+              <p class="exp-inherit">${T('export.crossfadeInherit')}<span class="exp-inherit-ms">30</span> ${T('export.crossfadeUnit')}</p>
               <label>${T('export.fadeIn')}
                 <input id="mFadeIn" type="number" min="0" max="10000" step="10" value="0" /> ms
               </label>
@@ -282,7 +276,9 @@
       '.exp-tab:disabled{opacity:.4;cursor:not-allowed}' +
       '.exp-check{flex-direction:row !important;gap:6px !important;cursor:pointer}' +
       '.exp-group{display:flex;flex-direction:column;gap:8px;padding:9px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-md)}' +
-      '.exp-group-title{font-size:10px;font-weight:600;color:var(--text-tertiary);letter-spacing:.8px;text-transform:uppercase}';
+      '.exp-group-title{font-size:10px;font-weight:600;color:var(--text-tertiary);letter-spacing:.8px;text-transform:uppercase}' +
+      '.exp-inherit{margin:0;font-size:12px;color:var(--text-secondary)}' +
+      '.exp-inherit-ms{color:var(--text-primary);font-variant-numeric:tabular-nums}';
     document.head.appendChild(style);
     return overlay;
   }
@@ -356,7 +352,6 @@
       el('aNormalize').checked = a.normalize;
       el('aPeak').value = String(a.peakDb);
       el('aLufs').value = a.lufsTarget == null ? '' : String(a.lufsTarget);
-      el('aCrossfade').value = String(a.crossfadeMs);
       el('aFadeIn').value = String(a.fadeInMs);
       el('aFadeOut').value = String(a.fadeOutMs);
       el('aRange').value = a.range;
@@ -369,7 +364,6 @@
       el('vResolution').value = v.resolution;
       el('vAudioBitrate').value = String(v.audioBitrate / 1000);
       el('vAudio').checked = v.includeAudio;
-      el('vCrossfade').value = String(v.crossfadeMs);
       el('vFadeIn').value = String(v.fadeInMs);
       el('vFadeOut').value = String(v.fadeOutMs);
     }
@@ -380,7 +374,6 @@
       el('mNormalize').checked = m.normalize;
       el('mPeak').value = String(m.peakDb);
       el('mLufs').value = m.lufsTarget == null ? '' : String(m.lufsTarget);
-      el('mCrossfade').value = String(m.crossfadeMs);
       el('mFadeIn').value = String(m.fadeInMs);
       el('mFadeOut').value = String(m.fadeOutMs);
       el('mPadBar').checked = m.padBar;
@@ -391,7 +384,6 @@
 
   /** 当前控件 → 可持久化的参数对象（不含文件名字段，名字每次按源文件重新生成）。 */
   function snapshotPrefs() {
-    const crossfadeOf = (id) => Math.max(0, parseInt(el(id).value, 10) || 0);
     const fadeOf = (id) => Math.max(0, parseFloat(el(id).value) || 0);
     return {
       audio: {
@@ -402,7 +394,6 @@
         normalize: el('aNormalize').checked,
         peakDb: parseFloat(el('aPeak').value),
         lufsTarget: el('aLufs').value ? parseFloat(el('aLufs').value) : null,
-        crossfadeMs: crossfadeOf('aCrossfade'),
         fadeInMs: fadeOf('aFadeIn'),
         fadeOutMs: fadeOf('aFadeOut'),
         range: el('aRange').value,
@@ -413,7 +404,6 @@
         resolution: el('vResolution').value,
         audioBitrate: parseInt(el('vAudioBitrate').value, 10) * 1000,
         includeAudio: el('vAudio').checked,
-        crossfadeMs: crossfadeOf('vCrossfade'),
         fadeInMs: fadeOf('vFadeIn'),
         fadeOutMs: fadeOf('vFadeOut'),
       },
@@ -423,7 +413,6 @@
         normalize: el('mNormalize').checked,
         peakDb: parseFloat(el('mPeak').value),
         lufsTarget: el('mLufs').value ? parseFloat(el('mLufs').value) : null,
-        crossfadeMs: crossfadeOf('mCrossfade'),
         fadeInMs: fadeOf('mFadeIn'),
         fadeOutMs: fadeOf('mFadeOut'),
         padBar: el('mPadBar').checked,
@@ -459,11 +448,10 @@
   function open(opts, callbacks) {
     if (!overlay) overlay = buildDom();
     exportCb = callbacks.onExport || null;
-    // 交叉淡化预填全局高级设置（store.js 铺平挂载到 MC 顶层）
+    // 交叉淡化继承工作台的全局设置（导出面板不提供覆盖入口）
     const g = MC.loadGlobalSettings() || { crossfadeMs: 30 };
-    el('aCrossfade').value = String(g.crossfadeMs);
-    el('vCrossfade').value = String(g.crossfadeMs);
-    el('mCrossfade').value = String(g.crossfadeMs);
+    const inheritMs = String(Math.max(0, Number(g.crossfadeMs) || 0));
+    overlay.querySelectorAll('.exp-inherit-ms').forEach((n) => { n.textContent = inheritMs; });
     el('aName').value = opts.baseName || 'remix';
     el('vName').value = opts.baseName || 'remix';
     el('dName').value = (opts.baseName || 'remix') + '_grid';
@@ -545,7 +533,6 @@
           return;
         }
       }
-      const crossfadeMs = Math.max(0, parseInt(el(tab === 'audio' ? 'aCrossfade' : tab === 'video' ? 'vCrossfade' : 'mCrossfade').value, 10) || 0);
       // 记住本次参数（A5-4）：下次打开预填
       if (typeof MC.saveGlobalSettings === 'function') {
         MC.saveGlobalSettings({ exportPrefs: snapshotPrefs() });
@@ -560,7 +547,6 @@
           normalize: el('aNormalize').checked,
           peakDb: parseFloat(el('aPeak').value),
           lufsTarget: el('aLufs').value ? parseFloat(el('aLufs').value) : null,
-          crossfadeMs,
           fadeInMs: Math.max(0, parseFloat(el('aFadeIn').value) || 0),
           fadeOutMs: Math.max(0, parseFloat(el('aFadeOut').value) || 0),
           split: el('aRange').value === 'split',
@@ -576,7 +562,6 @@
           maxHeight: res.maxHeight,
           audioBitrate: parseInt(el('vAudioBitrate').value, 10) * 1000,
           mute: !el('vAudio').checked,
-          crossfadeMs,
           fadeInMs: Math.max(0, parseFloat(el('vFadeIn').value) || 0),
           fadeOutMs: Math.max(0, parseFloat(el('vFadeOut').value) || 0),
           fileName: el('vName').value.trim(),
@@ -595,7 +580,6 @@
           normalize: el('mNormalize').checked,
           peakDb: parseFloat(el('mPeak').value),
           lufsTarget: el('mLufs').value ? parseFloat(el('mLufs').value) : null,
-          crossfadeMs,
           fadeInMs: Math.max(0, parseFloat(el('mFadeIn').value) || 0),
           fadeOutMs: Math.max(0, parseFloat(el('mFadeOut').value) || 0),
           padBar: el('mPadBar').checked,

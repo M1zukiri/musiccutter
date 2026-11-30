@@ -73,12 +73,12 @@ const lines = csv.text.trimEnd().split('\n');
 ok('CSV 含注释头与表头', lines[0].startsWith('# tempokiri grid export') && lines.some((l) => l.startsWith('bar,start_sec')));
 const headerIdx = lines.findIndex((l) => l.startsWith('bar,'));
 const rows = lines.slice(headerIdx + 1);
-ok('CSV 每小节一行且列数正确', rows.length > 0 && rows.every((r) => r.split(',').length === 6), `rows=${rows.length}`);
-ok('CSV 首行为第 1 小节 120 BPM', /^1,0,2,2,120,4$/.test(rows[0]), rows[0]);
+ok('CSV 每小节一行且列数正确', rows.length > 0 && rows.every((r) => r.split(',').length === 8), `rows=${rows.length}`);
+ok('CSV 首行为第 1 小节 120 BPM', /^1,0,2,2,120,4,4,4$/.test(rows[0]), rows[0]);
 
 const json = await exportData('json');
 const obj = JSON.parse(json.text);
-ok('JSON format 标记', obj.format === 'tempokiri-grid-v1');
+ok('JSON format 标记', obj.format === 'tempokiri-grid-v2' && Array.isArray(obj.cellEdges));
 ok('JSON 含 segments/bars/beats', Array.isArray(obj.segments) && obj.segments.length >= 1 && obj.bars.length === rows.length && Array.isArray(obj.beats));
 ok('JSON bars 与小节数一致', obj.bars.length === rows.length, `${obj.bars.length} vs ${rows.length}`);
 

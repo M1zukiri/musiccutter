@@ -17,9 +17,11 @@
   }
 
   function fmtTime(sec) {
-    const m = Math.floor(sec / 60);
-    const s = (sec % 60).toFixed(1);
-    return m + ':' + (s < 10 ? '0' : '') + s;
+    if (!Number.isFinite(sec)) return '—';
+    const ticks = Math.round(Math.abs(sec) * 10);
+    const m = Math.floor(ticks / 600);
+    const s = ((ticks % 600) / 10).toFixed(1).padStart(4, '0');
+    return (sec < 0 && ticks ? '-' : '') + m + ':' + s;
   }
 
   /**
@@ -45,7 +47,7 @@
       if (it.silent) {
         // 静音段：无起/止源区间，主行显示时长；音乐单位定义时附注参数（如 2 小节 @ 140）
         const mus = (it.unit === 'bar' || it.unit === 'beat')
-          ? `（${it.qty} ${T(it.unit === 'bar' ? 'seq.unitBar' : 'seq.unitBeat')} @ ${it.bpm || 120} BPM ${it.beatsPerBar || 4}/${it.beatUnit || 4}）`
+          ? `（${it.qty} ${T(it.unit === 'bar' ? 'seq.unitBar' : 'seq.unitBeat')}${it.cells ? ' + ' + it.cells + ' ' + T('seq.unitCell') : ''} @ ${it.bpm || 120} BPM ${it.beatsPerBar || 4}/${it.beatUnit || 4}）`
           : '';
         card.innerHTML = `
           <span class="seq-num">${idx + 1}</span>
@@ -56,7 +58,7 @@
           <button class="btn-mini down" title="${T('seq.down')}">↓</button>
           <button class="btn-mini del" title="${T('seq.del')}">✕</button>
           <span class="seq-detail" hidden>
-            <label class="fade">${T('seq.silentDur')} <input type="number" class="silent-dur" value="${Number((it.durationSec || 0).toFixed(3))}" min="0.01" step="0.01" /> ${T('seq.unitSec')}</label>
+            <span class="silent-length"></span>
             <label class="fade">${T('seq.fadeIn')} <input type="number" class="fade-in" value="${it.fadeInMs}" min="0" max="5000" step="10" /> ${T('seq.ms')}</label>
             <label class="fade">${T('seq.fadeOut')} <input type="number" class="fade-out" value="${it.fadeOutMs}" min="0" max="5000" step="10" /> ${T('seq.ms')}</label>
           </span>`;
@@ -112,12 +114,10 @@
         handlers.onFade(it.id, it.fadeInMs, Math.max(0, parseInt(e.target.value, 10) || 0));
       });
       if (it.silent) {
-        card.querySelector('.silent-dur').addEventListener('change', (e) => {
-          const v = parseFloat(e.target.value);
-          if (Number.isFinite(v) && v > 0 && handlers.onSilentDur) handlers.onSilentDur(it.id, v);
-          else {
-            e.target.value = Number((it.durationSec || 0).toFixed(3)); // 还原非法值
-          }
+        MC.UnitInput.mountLength(card.querySelector('.silent-length'), {
+          spec: { unit: it.unit || 'sec', qty: it.qty ?? it.durationSec, cells: it.cells || 0 },
+          params: () => ({ bpm: it.bpm || 120, beatsPerBar: it.beatsPerBar || 4, beatUnit: it.beatUnit || 4, resolution: it.resolution || it.beatsPerBar || 4 }),
+          onChange: (spec, sec) => handlers.onSilentDur(it.id, spec, sec),
         });
       }
       attachDrag(card, idx, handlers, container);
@@ -131,12 +131,9 @@
     const e = card.querySelector('.edge-end');
     if (!s || !e || it.silent) return;
     const fmt = (t) => (Number.isFinite(t) ? fmtTime(t) : '—');
-    if (it.mode === 'time') {
-      s.textContent = fmt(it.startTime);
-      e.textContent = fmt(it.endTime);
-    } else {
-      s.textContent = (it.startBar != null ? it.startBar : '?') + T('seq.unitBar') + (it.startCell ? ' ' + it.startCell + T('seq.unitCell') : '');
-      e.textContent = (it.endBar != null ? it.endBar : '?') + T('seq.unitBar') + (it.endCell ? ' ' + it.endCell + T('seq.unitCell') : '');
+    for (const [edge, el] of [['start', s], ['end', e]]) {
+      el.textContent = (it[edge + 'Mode'] || it.mode) === 'time' ? fmt(it[edge + 'Time'])
+        : (it[edge + 'Bar'] ?? '?') + T('seq.unitBar') + ' ' + (it[edge + 'Cell'] ?? '?') + T('seq.unitCell');
     }
   }
 
@@ -219,13 +216,13 @@
     card.addEventListener('pointercancel', finish);
   }
 
-  /** 更新序列信息（段落数 / 总时长）。 */
-  function updateSeqInfo(elInfo, items, seqMod) {
+  /** 更新序列信息（段落数 / 总时长）；mixSeconds 为成片实际时长（扣接缝），缺省回落名义时长。 */
+  function updateSeqInfo(elInfo, items, seqMod, mixSeconds) {
     if (!items.length) {
       elInfo.textContent = '';
       return;
     }
-    const total = seqMod.totalDuration(items);
+    const total = Number.isFinite(mixSeconds) ? mixSeconds : seqMod.totalDuration(items);
     elInfo.textContent = T('seq.info', { count: items.length, total: fmtTime(total) });
   }
 

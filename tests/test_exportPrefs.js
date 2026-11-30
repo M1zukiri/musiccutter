@@ -23,7 +23,7 @@ test('sanitizeExportPrefs: 数值夹取与枚举回落', () => {
   assert.equal(r.audio.mp3Bitrate, 320);
   assert.equal(r.audio.sampleRate, 'src');
   assert.equal(r.audio.peakDb, 0);
-  assert.equal(r.audio.crossfadeMs, 0);
+  assert.equal(r.audio.crossfadeMs, undefined);
   assert.equal(r.audio.fadeInMs, 10000);
   assert.equal(r.audio.lufsTarget, -16);
 });
@@ -38,6 +38,7 @@ test('sanitizeExportPrefs: 合法值原样保留，布尔与可选字段', () =>
   assert.equal(r.audio.format, 'mp3');
   assert.equal(r.audio.normalize, true);
   assert.equal(r.audio.lufsTarget, null);
+  assert.equal(r.audio.crossfadeMs, undefined);
   assert.equal(r.audio.fadeInMs, 300);
   assert.equal(r.video.framerate, '30');
   assert.equal(r.video.includeAudio, false);

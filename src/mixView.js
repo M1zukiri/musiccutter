@@ -1,0 +1,1059 @@
+/**
+ * mixView.js — 成片尺与选段检查器（拍尺剪辑台 PR04）。
+ *
+ * 界面只消费传入的布局，不自己推导第二份时间轴：
+ *   layout = { totalSamples, spans: [{ at, len, overlap }] }  // 全部为输出采样点，结束排他
+ *   items  = [{ id, name?, silent?, gainDb?, lowDb?, highDb?,
+ *               fadeInMs?, fadeOutMs?, joinMs?,
+ *               source?: { label?, startSec?, endSec? } }]
+ *
+ * 约定：
+ *   - 段位置（left/width）、成片时间、接缝样本数全部来自 layout；sampleRate 只用于显示换算。
+ *   - items 与 layout.spans 按数组顺序一一对应（布局里没有 id），顺序由宿主保证。
+ *   - gainDb ±24 dB，lowDb / highDb ±12 dB（PR02 核心），缺省 0，不改写调用方数据。
+ *   - joinMs 属于进入该段的接缝：显式 0 为硬切；未提供（undefined / null）表示跟随全局，
+ *     此时显示 layout 的 overlap 实际值，检查器标注「全局」。恢复继承用 onPatch(id, { joinMs: null })。
+ *   - joinMs 上限与 PR01 computeMixLayout 同源：min(本段 at + overlap, 本段 len)，不是前一段长度。
+ *   - 极短段（宽 < 2%）另有编号清单，键盘/鼠标都能选中，时间轴本身不设最小宽度。
+ *   - 拖动中按 Esc 取消（document 级监听，焦点在界面外也生效），不提交、恢复绘制与 ARIA。
+ *   - 所有修改经 onPatch(id, patch) 回传，patch 只含被改字段；本模块不拥有数据模型。
+ *
+ * 用法：
+ *   const view = MC.mixView.create(mount, {
+ *     sampleRate, layout, items, selectedId,
+ *     T,                                   // 注入 i18n 文案函数
+ *     onSelect(id), onPatch(id, patch), onPreviewSeam(seam),
+ *   });
+ *   view.setLayout(layout); view.setItems(items); view.setSelected(id);
+ *   view.setPlayhead(sampleOrNull); view.destroy();
+ */
+(function (global, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    global.MC = global.MC || {};
+    global.MC.mixView = factory();
+  }
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  const FADE_MAX_MS = 5000;
+  const GAIN_DB_MIN = -24;
+  const GAIN_DB_MAX = 24;
+  const EQ_DB_MIN = -12;
+  const EQ_DB_MAX = 12;
+  const STEP_MS = 10;
+  const STEP_MS_BIG = 100;
+  const STEP_MS_PAGE = 1000;
+
+  const FIELDS = {
+    gainDb: { min: GAIN_DB_MIN, max: GAIN_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.gain' },
+    lowDb: { min: EQ_DB_MIN, max: EQ_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.low' },
+    highDb: { min: EQ_DB_MIN, max: EQ_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.high' },
+    fadeInMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeIn' },
+    fadeOutMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeOut' },
+    joinMs: { min: 0, max: 0, step: STEP_MS, kind: 'ms', labelKey: 'mix.join' },
+  };
+
+  const STYLE_ID = 'mixview-style';
+  const STYLE_TEXT = [
+    '.mixview{--mv-fg:var(--text-primary,#173543);--mv-mute:var(--text-secondary,#4b646a);',
+    '--mv-line:var(--border-subtle,#afc2bd);--mv-accent:var(--accent,#145da2);',
+    '--mv-on-accent:var(--accent-fg,#ffffff);--mv-panel:var(--panel,#f8faf5);',
+    '--mv-paper:var(--wave-bg,#d2e5de);',
+    'display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--mv-line);',
+    'border-radius:3px;background:var(--mv-panel);color:var(--mv-fg);',
+    "font:13px/1.45 'Microsoft YaHei','PingFang SC',sans-serif}",
+    '.mixview [hidden]{display:none!important}',
+    '.mv-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+    '.mv-title{margin:0;font-size:15px;letter-spacing:.02em}',
+    '.mv-summary{font:12px Consolas,monospace;color:var(--mv-mute);font-variant-numeric:tabular-nums}',
+    '.mv-lane-wrap{display:flex;flex-direction:column;gap:2px}',
+    '.mv-lane{position:relative;height:56px;margin:0 10px;background:var(--mv-paper);',
+    'border:1px solid var(--mv-line)}',
+    '.mv-seg{position:absolute;top:0;bottom:0;min-width:0}',
+    '.mv-seg-btn{position:absolute;inset:0;display:flex;align-items:center;gap:4px;padding:0 6px;',
+    'overflow:hidden;background:transparent;border:0;border-right:1px solid var(--mv-line);',
+    'color:inherit;font:inherit;text-align:left;cursor:pointer}',
+    '.mv-seg-btn:hover{background:rgba(127,127,127,.14)}',
+    '.mv-seg.is-selected .mv-seg-btn{box-shadow:inset 0 0 0 2px var(--mv-accent)}',
+    '.mv-letter{display:inline-grid;place-items:center;flex:0 0 auto;width:16px;height:16px;',
+    'border:1px solid var(--mv-line);font:700 10px Consolas,monospace}',
+    '.mv-seg.is-selected .mv-letter{background:var(--mv-accent);border-color:var(--mv-accent);',
+    'color:var(--mv-on-accent)}',
+    '.mv-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.mv-seg.is-silent .mv-name{color:var(--mv-mute)}',
+    '.mv-dur{flex:0 0 auto;margin-left:auto;font:11px Consolas,monospace;color:var(--mv-mute)}',
+    '.mv-fade{position:absolute;bottom:0;height:10px;pointer-events:none;opacity:.55}',
+    '.mv-fade-in{left:0;background:linear-gradient(90deg,var(--mv-accent),transparent)}',
+    '.mv-fade-out{right:0;background:linear-gradient(270deg,var(--mv-accent),transparent)}',
+    '.mv-handle{position:absolute;width:12px;height:12px;background:var(--mv-accent);',
+    'border-radius:2px;cursor:ew-resize;z-index:4;touch-action:none;pointer-events:auto;',
+    'box-shadow:0 0 0 1px var(--mv-paper)}',
+    '.mv-handle[aria-disabled="true"]{opacity:.4;cursor:default;pointer-events:none}',
+    '.mv-hi{left:0;bottom:0;transform:translateX(-50%)}',
+    '.mv-ho{right:0;bottom:14px;transform:translateX(50%)}',
+    '.mv-hj{left:0;top:1px;transform:translateX(-50%);width:10px;height:12px;border-radius:0 0 3px 3px}',
+    '.mv-tip{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);padding:1px 5px;',
+    'border:1px solid var(--mv-line);background:var(--mv-panel);font:11px Consolas,monospace;',
+    'white-space:nowrap;opacity:0;pointer-events:none;z-index:6}',
+    '.mv-handle:hover .mv-tip,.mv-handle:focus-visible .mv-tip,.mv-handle.is-dragging .mv-tip{opacity:1}',
+    '.mv-playhead{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--mv-accent);',
+    'pointer-events:none;z-index:5}',
+    '.mv-axis{position:relative;height:16px;margin:0 10px;font:11px Consolas,monospace;color:var(--mv-mute)}',
+    '.mv-tick{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}',
+    '.mv-tick.is-start{transform:none}',
+    '.mv-tick.is-end{transform:translateX(-100%)}',
+    '.mv-jump{display:flex;flex-wrap:wrap;gap:2px;margin:0 10px}',
+    '.mv-jump-btn{min-width:20px;padding:1px 4px;border:1px solid var(--mv-line);background:transparent;',
+    'color:inherit;font:11px Consolas,monospace;cursor:pointer;border-radius:2px}',
+    '.mv-jump-btn[aria-pressed="true"]{background:var(--mv-accent);border-color:var(--mv-accent);',
+    'color:var(--mv-on-accent)}',
+    '.mv-empty{padding:14px;text-align:center;color:var(--mv-mute);font-size:12px}',
+    '.mv-inspector{display:flex;flex-direction:column;gap:6px;padding:8px 10px;',
+    'border-top:1px solid var(--mv-line)}',
+    '.mv-insp-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}',
+    '.mv-tag{font:700 10px Consolas,monospace;letter-spacing:.08em;color:var(--mv-fg)}',
+    '.mv-insp-title{margin:0;font-size:15px}',
+    '.mv-insp-letter{color:var(--mv-fg)}',
+    '.mv-note{color:var(--mv-mute);font-size:11px}',
+    '.mv-status{margin:0;font-size:11px;color:var(--mv-mute)}',
+    '.mv-map{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));',
+    'gap:2px 14px;margin:0}',
+    '.mv-map div{display:flex;align-items:baseline;justify-content:space-between;gap:8px;',
+    'border-bottom:1px dotted var(--mv-line);padding:1px 0}',
+    '.mv-map dt{color:var(--mv-mute);font-size:12px}',
+    '.mv-map dd{margin:0;font:12px Consolas,monospace;text-align:right;font-variant-numeric:tabular-nums}',
+    '.mv-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:4px 12px}',
+    '@media (max-width:480px){.mv-fields{grid-template-columns:1fr}}',
+    '.mv-field{display:flex;align-items:center;gap:4px;min-width:0}',
+    '.mv-field-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mv-mute);font-size:12px;white-space:nowrap}',
+    '.mv-input{flex:0 0 auto;width:62px;background:transparent;border:1px solid var(--mv-line);color:inherit;',
+    'font:12px Consolas,monospace;padding:1px 4px;border-radius:2px;text-align:right;',
+    'font-variant-numeric:tabular-nums}',
+    '.mv-input:disabled{opacity:.45}',
+    '.mv-unit{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mv-mute);font-size:11px}',
+    '.mv-inherit{flex:0 0 auto;padding:1px 5px;border:1px solid var(--mv-line);border-radius:2px;',
+    'background:transparent;color:var(--mv-mute);font-size:11px;font-family:inherit;cursor:pointer}',
+    '.mv-inherit:hover{border-color:var(--mv-accent);color:var(--mv-fg)}',
+    '.mv-join-hint{margin:0;color:var(--mv-mute);font-size:11px}',
+    '.mv-preview{align-self:flex-start;padding:2px 10px;border:1px solid var(--mv-line);',
+    'border-radius:2px;background:transparent;color:inherit;font-size:12px;font-family:inherit;cursor:pointer}',
+    '.mv-preview:hover:not(:disabled){border-color:var(--mv-accent);color:var(--mv-fg)}',
+    '.mv-preview:disabled{opacity:.45;cursor:default}',
+    '.mv-handle:focus-visible,.mv-seg-btn:focus-visible,.mv-input:focus-visible,',
+    '.mv-preview:focus-visible,.mv-jump-btn:focus-visible,.mv-inherit:focus-visible{',
+    'outline:2px solid var(--mv-accent);outline-offset:2px}',
+  ].join('');
+
+  // ---------------------------------------------------------------- 纯函数
+
+  function clamp(value, lo, hi) {
+    return value < lo ? lo : (value > hi ? hi : value);
+  }
+
+  function trimDb(value) {
+    return Math.round(value * 10) / 10;
+  }
+
+  function formatClock(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '—';
+    const m = Math.floor(sec / 60);
+    const s = sec - m * 60;
+    return m + ':' + s.toFixed(1).padStart(4, '0');
+  }
+
+  function formatDb(value) {
+    const v = trimDb(Number(value) || 0);
+    return String(v === 0 ? 0 : v);
+  }
+
+  /** 输出布局校验：样本点、结束排他；非法输入直接抛错，定位到具体 span。 */
+  function normalizeLayout(layout) {
+    if (!layout || typeof layout !== 'object') throw new TypeError('mixView: 缺少 layout');
+    const totalSamples = Math.round(Number(layout.totalSamples));
+    if (!Number.isFinite(totalSamples) || totalSamples < 0) {
+      throw new TypeError('mixView: layout.totalSamples 必须是非负样本数');
+    }
+    if (!Array.isArray(layout.spans)) throw new TypeError('mixView: layout.spans 必须是数组');
+    const spans = layout.spans.map((span, i) => {
+      const at = Math.round(Number(span && span.at));
+      const len = Math.round(Number(span && span.len));
+      const overlap = Math.round(Number(span && span.overlap != null ? span.overlap : 0));
+      if (!Number.isFinite(at) || at < 0) throw new TypeError('mixView: layout.spans[' + i + '].at 非法');
+      if (!Number.isFinite(len) || len <= 0) throw new TypeError('mixView: layout.spans[' + i + '].len 必须是正样本数');
+      if (!Number.isFinite(overlap) || overlap < 0) throw new TypeError('mixView: layout.spans[' + i + '].overlap 非法');
+      if (at + len > totalSamples) throw new TypeError('mixView: layout.spans[' + i + '] 超出 totalSamples');
+      return { at, len, overlap };
+    });
+    if (spans.length && totalSamples === 0) throw new TypeError('mixView: 有片段时 totalSamples 必须为正');
+    return { totalSamples, spans };
+  }
+
+  function indexOfId(items, id) {
+    for (let i = 0; i < items.length; i++) if (String(items[i].id) === String(id)) return i;
+    return -1;
+  }
+
+  function letterOf(index) {
+    return index < 26 ? String.fromCharCode(65 + index) : '#' + (index + 1);
+  }
+
+  /** 某字段在当前段上的取值上下限（淡入淡出受段长限制；接缝上限与 PR01 布局同源）。 */
+  function limitsFor(field, index, layout, sampleRate) {
+    const spec = FIELDS[field];
+    if (!spec) throw new TypeError('mixView: 未知字段 ' + field);
+    const span = layout.spans[index];
+    if (!span) return { min: spec.min, max: spec.max };
+    const lenMs = (span.len / sampleRate) * 1000;
+    if (field === 'fadeInMs' || field === 'fadeOutMs') {
+      return { min: 0, max: Math.max(0, Math.min(FADE_MAX_MS, Math.floor(lenMs))) };
+    }
+    if (field === 'joinMs') {
+      if (index <= 0) return { min: 0, max: 0 };
+      // 与 PR01 computeMixLayout 同源：overlap = min(join, 累计输出长度, 本段长度)。
+      // 累计输出长度 = 本段 at + 本段 overlap（此处 overlap 是进入本段的接缝样本数）。
+      const capSamples = Math.min(span.at + span.overlap, span.len);
+      return { min: 0, max: Math.max(0, Math.floor((capSamples / sampleRate) * 1000)) };
+    }
+    return { min: spec.min, max: spec.max };
+  }
+
+  function clampField(field, value, limits) {
+    const spec = FIELDS[field];
+    if (!spec) return null;
+    const v = Number(value);
+    if (!Number.isFinite(v)) return null;
+    const lim = limits || { min: spec.min, max: spec.max };
+    const clamped = clamp(v, lim.min, lim.max);
+    return spec.kind === 'ms' ? Math.round(clamped) : trimDb(clamped);
+  }
+
+  /** 数据规范化：缺省 DSP 参数补 0，joinMs 保持 null 表示「未单段设置」。 */
+  function normalizeItems(items, layout, sampleRate) {
+    if (!Array.isArray(items)) throw new TypeError('mixView: items 必须是数组');
+    if (items.length !== layout.spans.length) {
+      throw new TypeError('mixView: items(' + items.length + ') 与 layout.spans(' + layout.spans.length + ') 数量不一致');
+    }
+    const seen = new Set();
+    return items.map((raw, i) => {
+      const item = raw || {};
+      if (item.id == null) throw new TypeError('mixView: items[' + i + '] 缺少 id');
+      const key = String(item.id);
+      if (seen.has(key)) throw new TypeError('mixView: 重复的段 id ' + key);
+      seen.add(key);
+      const num = (name) => {
+        const v = Number(item[name]);
+        return Number.isFinite(v) ? v : 0;
+      };
+      const out = {
+        id: item.id,
+        name: typeof item.name === 'string' ? item.name : '',
+        silent: !!item.silent,
+        gainDb: clampField('gainDb', num('gainDb'), limitsFor('gainDb', i, layout, sampleRate)),
+        lowDb: clampField('lowDb', num('lowDb'), limitsFor('lowDb', i, layout, sampleRate)),
+        highDb: clampField('highDb', num('highDb'), limitsFor('highDb', i, layout, sampleRate)),
+        fadeInMs: clampField('fadeInMs', num('fadeInMs'), limitsFor('fadeInMs', i, layout, sampleRate)),
+        fadeOutMs: clampField('fadeOutMs', num('fadeOutMs'), limitsFor('fadeOutMs', i, layout, sampleRate)),
+        joinMs: null,
+        source: null,
+      };
+      if (item.joinMs != null) {
+        out.joinMs = clampField('joinMs', item.joinMs, limitsFor('joinMs', i, layout, sampleRate));
+      }
+      const src = item.source;
+      if (src && typeof src === 'object') {
+        out.source = {
+          label: src.label == null ? '' : String(src.label),
+          startSec: Number.isFinite(Number(src.startSec)) ? Number(src.startSec) : null,
+          endSec: Number.isFinite(Number(src.endSec)) ? Number(src.endSec) : null,
+        };
+      }
+      return out;
+    });
+  }
+
+  /** 接缝显示值：未单段设置时取 layout.overlap（实际混音用值），显式 0 保持硬切。 */
+  function joinValue(index, items_, layout, sampleRate) {
+    const item = items_[index];
+    if (!item) return 0;
+    const limits = limitsFor('joinMs', index, layout, sampleRate);
+    if (item.joinMs != null) return clampField('joinMs', item.joinMs, limits);
+    const overlap = layout.spans[index].overlap;
+    return clampField('joinMs', (overlap / sampleRate) * 1000, limits);
+  }
+
+  function fieldValue(field, index, items_, layout, sampleRate) {
+    if (field === 'joinMs') return joinValue(index, items_, layout, sampleRate);
+    const item = items_[index];
+    if (!item) return 0;
+    return clampField(field, item[field], limitsFor(field, index, layout, sampleRate));
+  }
+
+  /** 手柄键盘步进：淡出手柄在右边缘，左键加长；其余右键加长。 */
+  function stepHandleValue(field, key, shiftKey, current, limits) {
+    if (field !== 'fadeInMs' && field !== 'fadeOutMs' && field !== 'joinMs') return null;
+    const dir = field === 'fadeOutMs' ? -1 : 1;
+    const step = shiftKey ? STEP_MS_BIG : STEP_MS;
+    let next;
+    if (key === 'Home') next = limits.min;
+    else if (key === 'End') next = limits.max;
+    else if (key === 'ArrowRight') next = current + dir * step;
+    else if (key === 'ArrowLeft') next = current - dir * step;
+    else if (key === 'PageUp') next = current + dir * STEP_MS_PAGE;
+    else if (key === 'PageDown') next = current - dir * STEP_MS_PAGE;
+    else return null;
+    return clampField(field, next, limits);
+  }
+
+  function pxToMs(totalSamples, sampleRate, widthPx) {
+    if (!(widthPx > 0) || !(sampleRate > 0)) return 0;
+    return (totalSamples / sampleRate) * 1000 / widthPx;
+  }
+
+  function percentOf(sample, total) {
+    if (!(total > 0)) return 0;
+    return Math.round(clamp((sample / total) * 100, 0, 100) * 1000) / 1000;
+  }
+
+  function seamInfo(index, items_, layout, sampleRate) {
+    if (index <= 0 || !layout.spans[index]) return null;
+    const span = layout.spans[index];
+    const joinMs = joinValue(index, items_, layout, sampleRate);
+    const capSamples = Math.min(span.at + span.overlap, span.len);
+    return {
+      index,
+      atSample: span.at,
+      overlapSamples: span.overlap,
+      overlapMs: Math.round((span.overlap / sampleRate) * 1000),
+      capSamples,
+      joinMs,
+      joinSamples: Math.round((joinMs / 1000) * sampleRate),
+      fromId: items_[index - 1].id,
+      toId: items_[index].id,
+      sampleRate,
+    };
+  }
+
+  // ---------------------------------------------------------------- DOM
+
+  function ensureStyles(doc) {
+    if (!doc || !doc.head || typeof doc.getElementById !== 'function') return;
+    if (doc.getElementById(STYLE_ID)) return;
+    const style = doc.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = STYLE_TEXT;
+    doc.head.appendChild(style);
+  }
+
+  function el(doc, tag, className, text) {
+    const node = doc.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  /**
+   * @param {HTMLElement} mount 挂载节点（main 提供 #mixEditor）
+   * @param {object} opts { sampleRate, layout, items, selectedId, T, onSelect, onPatch, onPreviewSeam }
+   */
+  function create(mount, opts) {
+    opts = opts || {};
+    if (!mount || typeof mount.appendChild !== 'function') {
+      throw new TypeError('mixView: mount 必须是可追加子节点的元素');
+    }
+    let sampleRate = Number(opts.sampleRate);
+    if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+      throw new TypeError('mixView: sampleRate 必须是正数');
+    }
+    const doc = mount.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (!doc || typeof doc.createElement !== 'function') throw new TypeError('mixView: 需要 DOM 环境');
+
+    const T = typeof opts.T === 'function' ? opts.T : (key) => key;
+    const onSelect = typeof opts.onSelect === 'function' ? opts.onSelect : null;
+    const onPatch = typeof opts.onPatch === 'function' ? opts.onPatch : null;
+    const onPreviewSeam = typeof opts.onPreviewSeam === 'function' ? opts.onPreviewSeam : null;
+
+    ensureStyles(doc);
+
+    let layout = normalizeLayout(opts.layout);
+    let items = normalizeItems(opts.items, layout, sampleRate);
+    let selectedId = opts.selectedId != null ? opts.selectedId : (items[0] ? items[0].id : null);
+    let selectedIndex = indexOfId(items, selectedId);
+    if (selectedIndex < 0) selectedIndex = items.length ? 0 : -1;
+    let dragging = null;
+    let destroyed = false;
+
+    const root = el(doc, 'section', 'mixview');
+    root.setAttribute('aria-label', T('mix.title'));
+
+    const head = el(doc, 'div', 'mv-head');
+    const title = el(doc, 'h3', 'mv-title', T('mix.title'));
+    const summary = el(doc, 'span', 'mv-summary');
+    head.appendChild(title);
+    head.appendChild(summary);
+
+    const laneWrap = el(doc, 'div', 'mv-lane-wrap');
+    const lane = el(doc, 'div', 'mv-lane');
+    lane.setAttribute('role', 'group');
+    lane.setAttribute('aria-label', T('mix.laneLabel'));
+    const axis = el(doc, 'div', 'mv-axis');
+    axis.setAttribute('aria-hidden', 'true');
+    laneWrap.appendChild(lane);
+    laneWrap.appendChild(axis);
+
+    const empty = el(doc, 'p', 'mv-empty', T('mix.empty'));
+    empty.hidden = true;
+
+    // 极短段的鼠标命中区不可靠（宽度小于手柄/字母），另给一条编号清单保证可选。
+    const jump = el(doc, 'div', 'mv-jump');
+    jump.setAttribute('role', 'group');
+    jump.setAttribute('aria-label', T('mix.jumpLabel'));
+    jump.hidden = true;
+
+    const playhead = el(doc, 'div', 'mv-playhead');
+    playhead.setAttribute('aria-hidden', 'true');
+    playhead.hidden = true;
+    lane.appendChild(playhead);
+
+    const inspector = el(doc, 'aside', 'mv-inspector');
+    inspector.setAttribute('aria-label', T('mix.inspector'));
+
+    const inspHead = el(doc, 'div', 'mv-insp-head');
+    const tag = el(doc, 'span', 'mv-tag', T('mix.inspector'));
+    const inspTitle = el(doc, 'h4', 'mv-insp-title');
+    const letterEl = el(doc, 'span', 'mv-insp-letter', 'A');
+    const nameEl = el(doc, 'span', 'mv-insp-name');
+    inspTitle.appendChild(letterEl);
+    inspTitle.appendChild(nameEl);
+    const noteEl = el(doc, 'small', 'mv-note', T('mix.derived'));
+    inspHead.appendChild(tag);
+    inspHead.appendChild(inspTitle);
+    inspHead.appendChild(noteEl);
+
+    const statusEl = el(doc, 'p', 'mv-status');
+    statusEl.setAttribute('role', 'status');
+
+    const map = el(doc, 'dl', 'mv-map');
+    function mapRow(labelKey) {
+      const row = el(doc, 'div', 'mv-map-row');
+      const dt = el(doc, 'dt', 'mv-map-key', T(labelKey));
+      const dd = el(doc, 'dd', 'mv-map-value');
+      row.appendChild(dt);
+      row.appendChild(dd);
+      map.appendChild(row);
+      return dd;
+    }
+    const srcBarsEl = mapRow('mix.sourceBars');
+    const srcPosEl = mapRow('mix.sourcePos');
+    const mixPosEl = mapRow('mix.mixPos');
+    const durEl = mapRow('mix.duration');
+    const neighborsEl = mapRow('mix.neighbors');
+
+    const fieldsEl = el(doc, 'div', 'mv-fields');
+    const fieldRefs = {};
+
+    function buildField(field, unitText) {
+      const spec = FIELDS[field];
+      const row = el(doc, 'div', 'mv-field');
+      const name = el(doc, 'span', 'mv-field-name', T(spec.labelKey));
+      const input = el(doc, 'input', 'mv-input');
+      input.type = 'number';
+      input.step = String(spec.step);
+      input.min = String(spec.min);
+      input.max = String(spec.max);
+      input.setAttribute('aria-label', T(spec.labelKey));
+      input.setAttribute('data-mv-field', field);
+      const unit = el(doc, 'span', 'mv-unit', unitText);
+      row.appendChild(name);
+      row.appendChild(input);
+      row.appendChild(unit);
+      let follow = null;
+      if (field === 'joinMs') {
+        follow = el(doc, 'button', 'mv-inherit', T('mix.joinFollow'));
+        follow.type = 'button';
+        follow.setAttribute('aria-label', T('mix.joinFollowAria'));
+        follow.hidden = true;
+        follow.addEventListener('click', () => resetJoin(selectedIndex));
+        row.appendChild(follow);
+      }
+      fieldsEl.appendChild(row);
+      input.addEventListener('change', () => commitInput(field));
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitInput(field);
+          input.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          input.value = displayValue(field);
+          input.blur();
+        }
+      });
+      fieldRefs[field] = { row, input, name, unit, follow, boundId: null };
+    }
+
+    const msUnit = T('mix.msUnit');
+    buildField('gainDb', 'dB');
+    buildField('lowDb', 'dB');
+    buildField('highDb', 'dB');
+    buildField('fadeInMs', msUnit);
+    buildField('fadeOutMs', msUnit);
+    buildField('joinMs', msUnit);
+
+    const joinHint = el(doc, 'p', 'mv-join-hint', T('mix.joinHint'));
+    const preview = el(doc, 'button', 'mv-preview', T('mix.previewSeam'));
+    preview.type = 'button';
+    preview.addEventListener('click', () => {
+      if (selectedIndex <= 0 || !onPreviewSeam) return;
+      const seam = seamInfo(selectedIndex, items, layout, sampleRate);
+      if (seam) onPreviewSeam(seam);
+    });
+
+    inspector.appendChild(inspHead);
+    inspector.appendChild(statusEl);
+    inspector.appendChild(map);
+    inspector.appendChild(fieldsEl);
+    inspector.appendChild(joinHint);
+    inspector.appendChild(preview);
+
+    root.appendChild(head);
+    root.appendChild(laneWrap);
+    root.appendChild(jump);
+    root.appendChild(empty);
+    root.appendChild(inspector);
+    mount.appendChild(root);
+
+    let segs = [];
+
+    function itemName(index) {
+      const item = items[index];
+      if (!item) return '';
+      return item.name || T('mix.untitled');
+    }
+
+    function segName(index) {
+      return letterOf(index) + ' ' + itemName(index);
+    }
+
+    function displayValue(field) {
+      const value = fieldValue(field, selectedIndex, items, layout, sampleRate);
+      return field === 'joinMs' ? String(Math.round(value)) : displayFieldValue(field, value);
+    }
+
+    function displayFieldValue(field, value) {
+      return FIELDS[field] && FIELDS[field].kind === 'ms' ? String(Math.round(value)) : formatDb(value);
+    }
+
+    function paintHandle(index, field, value) {
+      const ref = segs[index];
+      if (!ref) return;
+      const limits = limitsFor(field, index, layout, sampleRate);
+      const v = clampField(field, value, limits);
+      if (v == null) return;
+      const span = layout.spans[index];
+      const lenMs = (span.len / sampleRate) * 1000;
+      const pct = lenMs > 0 ? clamp((v / lenMs) * 100, 0, 100) : 0;
+      let handle = null;
+      let tip = null;
+      if (field === 'fadeInMs') {
+        ref.fadeIn.style.width = pct + '%';
+        ref.hi.style.left = pct + '%';
+        handle = ref.hi;
+        tip = ref.hiTip;
+      } else if (field === 'fadeOutMs') {
+        ref.fadeOut.style.width = pct + '%';
+        ref.ho.style.right = pct + '%';
+        handle = ref.ho;
+        tip = ref.hoTip;
+      } else if (field === 'joinMs') {
+        handle = ref.hj;
+        tip = ref.hjTip;
+      }
+      if (!handle) return;
+      handle.setAttribute('aria-valuemin', String(limits.min));
+      handle.setAttribute('aria-valuemax', String(limits.max));
+      handle.setAttribute('aria-valuenow', String(Math.round(v)));
+      handle.setAttribute('aria-valuetext', T('mix.msValue', { ms: Math.round(v) }));
+      if (tip) tip.textContent = T('mix.msValue', { ms: Math.round(v) });
+    }
+
+    function setHandleDisabled(handle, disabled) {
+      if (!handle) return;
+      if (disabled) {
+        handle.setAttribute('aria-disabled', 'true');
+        handle.setAttribute('tabindex', '-1');
+      } else {
+        handle.removeAttribute('aria-disabled');
+        handle.setAttribute('tabindex', '0');
+      }
+    }
+
+    function paintSegment(index) {
+      const ref = segs[index];
+      if (!ref) return;
+      const item = items[index];
+      const span = layout.spans[index];
+      ref.seg.style.left = percentOf(span.at, layout.totalSamples) + '%';
+      ref.seg.style.width = percentOf(span.len, layout.totalSamples) + '%';
+      ref.seg.classList.toggle('is-selected', index === selectedIndex);
+      ref.seg.classList.toggle('is-silent', !!item.silent);
+      ref.letter.textContent = letterOf(index);
+      ref.name.textContent = item.silent ? T('mix.silent') : itemName(index);
+      ref.dur.textContent = T('mix.seconds', { sec: ((span.len / sampleRate)).toFixed(1) });
+      const segLabel = T('mix.segAria', {
+        letter: letterOf(index),
+        name: itemName(index),
+        from: formatClock(span.at / sampleRate),
+        to: formatClock((span.at + span.len) / sampleRate),
+      });
+      ref.btn.setAttribute('aria-pressed', index === selectedIndex ? 'true' : 'false');
+      ref.btn.setAttribute('aria-label', segLabel);
+      if (ref.chip) {
+        ref.chip.textContent = letterOf(index);
+        ref.chip.setAttribute('aria-pressed', index === selectedIndex ? 'true' : 'false');
+        ref.chip.setAttribute('aria-label', segLabel);
+        ref.chip.title = itemName(index);
+      }
+      if (ref.hi) {
+        ref.hi.setAttribute('aria-label', T('mix.handleFadeIn', { name: segName(index) }));
+        paintHandle(index, 'fadeInMs', item.fadeInMs);
+        setHandleDisabled(ref.hi, !!item.silent || limitsFor('fadeInMs', index, layout, sampleRate).max <= 0);
+      }
+      if (ref.ho) {
+        ref.ho.setAttribute('aria-label', T('mix.handleFadeOut', { name: segName(index) }));
+        paintHandle(index, 'fadeOutMs', item.fadeOutMs);
+        setHandleDisabled(ref.ho, !!item.silent || limitsFor('fadeOutMs', index, layout, sampleRate).max <= 0);
+      }
+      if (ref.hj) {
+        ref.hj.setAttribute('aria-label', T('mix.handleJoin', { name: segName(index) }));
+        paintHandle(index, 'joinMs', joinValue(index, items, layout, sampleRate));
+        setHandleDisabled(ref.hj, limitsFor('joinMs', index, layout, sampleRate).max <= 0);
+      }
+    }
+
+    function captureFocus() {
+      const active = doc.activeElement;
+      if (!active || typeof active.getAttribute !== 'function') return null;
+      const id = active.getAttribute('data-mv-id');
+      if (id == null) return null;
+      return { id, role: active.getAttribute('data-mv-role') || 'btn' };
+    }
+
+    function restoreFocus(focus) {
+      if (!focus) return;
+      for (const ref of segs) {
+        if (String(items[ref.index].id) !== String(focus.id)) continue;
+        const target = focus.role === 'btn' ? ref.btn
+          : focus.role === 'jump' ? ref.chip
+            : focus.role === 'fade-in' ? ref.hi
+              : focus.role === 'fade-out' ? ref.ho
+                : ref.hj;
+        if (target && typeof target.focus === 'function') target.focus();
+        return;
+      }
+    }
+
+    function makeHandle(index, field, role, className) {
+      const handle = el(doc, 'div', 'mv-handle ' + className);
+      handle.setAttribute('role', 'slider');
+      handle.setAttribute('tabindex', '0');
+      handle.setAttribute('data-mv-id', String(items[index].id));
+      handle.setAttribute('data-mv-role', role);
+      const tip = el(doc, 'span', 'mv-tip');
+      handle.appendChild(tip);
+      handle.addEventListener('keydown', (e) => onHandleKey(e, index, field));
+      handle.addEventListener('pointerdown', (e) => onHandleDown(e, index, field, handle));
+      return { handle, tip };
+    }
+
+    function buildSegment(index) {
+      const item = items[index];
+      const seg = el(doc, 'div', 'mv-seg');
+      seg.setAttribute('data-mv-id', String(item.id));
+      const btn = el(doc, 'button', 'mv-seg-btn');
+      btn.type = 'button';
+      btn.setAttribute('data-mv-id', String(item.id));
+      btn.setAttribute('data-mv-role', 'btn');
+      const letter = el(doc, 'span', 'mv-letter', letterOf(index));
+      const name = el(doc, 'span', 'mv-name');
+      const dur = el(doc, 'span', 'mv-dur');
+      btn.appendChild(letter);
+      btn.appendChild(name);
+      btn.appendChild(dur);
+      btn.addEventListener('click', () => userSelect(index));
+      const fadeIn = el(doc, 'div', 'mv-fade mv-fade-in');
+      fadeIn.setAttribute('aria-hidden', 'true');
+      const fadeOut = el(doc, 'div', 'mv-fade mv-fade-out');
+      fadeOut.setAttribute('aria-hidden', 'true');
+      seg.appendChild(btn);
+      seg.appendChild(fadeIn);
+      seg.appendChild(fadeOut);
+      const hi = makeHandle(index, 'fadeInMs', 'fade-in', 'mv-hi');
+      const ho = makeHandle(index, 'fadeOutMs', 'fade-out', 'mv-ho');
+      if (item.silent) {
+        for (const handle of [hi.handle, ho.handle]) {
+          handle.setAttribute('aria-disabled', 'true');
+          handle.setAttribute('tabindex', '-1');
+        }
+      }
+      seg.appendChild(hi.handle);
+      seg.appendChild(ho.handle);
+      let hj = { handle: null, tip: null };
+      if (index > 0) {
+        hj = makeHandle(index, 'joinMs', 'join', 'mv-hj');
+        seg.appendChild(hj.handle);
+      }
+      lane.appendChild(seg);
+      return {
+        index, seg, btn, letter, name, dur, fadeIn, fadeOut,
+        hi: hi.handle, hiTip: hi.tip,
+        ho: ho.handle, hoTip: ho.tip,
+        hj: hj.handle, hjTip: hj.tip,
+      };
+    }
+
+    function rebuildJumpChips() {
+      jump.textContent = '';
+      for (let i = 0; i < items.length; i++) {
+        const chip = el(doc, 'button', 'mv-jump-btn', letterOf(i));
+        chip.type = 'button';
+        chip.setAttribute('data-mv-id', String(items[i].id));
+        chip.setAttribute('data-mv-role', 'jump');
+        chip.addEventListener('click', () => userSelect(i));
+        jump.appendChild(chip);
+        if (segs[i]) segs[i].chip = chip;
+      }
+    }
+
+    function updateJumpVisibility() {
+      const total = layout.totalSamples;
+      jump.hidden = !(items.length && total > 0 && layout.spans.some((s) => s.len / total < 0.02));
+    }
+
+    function rebuildSegments() {
+      const focus = captureFocus();
+      lane.textContent = '';
+      lane.appendChild(playhead);
+      segs = items.map((_, i) => buildSegment(i));
+      rebuildJumpChips();
+      updateSegments();
+      updateJumpVisibility();
+      restoreFocus(focus);
+    }
+
+    function updateSegments() {
+      for (let i = 0; i < segs.length; i++) paintSegment(i);
+    }
+
+    function updateSummary() {
+      summary.textContent = T('mix.summary', {
+        count: items.length,
+        duration: formatClock(layout.totalSamples / sampleRate),
+      });
+    }
+
+    function neighborsText(index) {
+      const prev = index > 0 ? segName(index - 1) : T('mix.none');
+      const next = index < items.length - 1 ? segName(index + 1) : T('mix.none');
+      return prev + ' / ' + next;
+    }
+
+    function updateInspector() {
+      if (!items.length || selectedIndex < 0) {
+        inspector.hidden = true;
+        empty.hidden = false;
+        laneWrap.hidden = true;
+        return;
+      }
+      inspector.hidden = false;
+      empty.hidden = true;
+      laneWrap.hidden = false;
+      const item = items[selectedIndex];
+      const span = layout.spans[selectedIndex];
+      const active = doc.activeElement;
+      letterEl.textContent = letterOf(selectedIndex);
+      nameEl.textContent = itemName(selectedIndex);
+      inspector.classList.toggle('is-silent', !!item.silent);
+      srcBarsEl.textContent = item.silent ? T('mix.silent') : (item.source && item.source.label ? item.source.label : T('mix.none'));
+      srcPosEl.textContent = item.source && item.source.startSec != null && item.source.endSec != null
+        ? formatClock(item.source.startSec) + ' — ' + formatClock(item.source.endSec)
+        : T('mix.none');
+      mixPosEl.textContent = formatClock(span.at / sampleRate) + ' — ' + formatClock((span.at + span.len) / sampleRate);
+      durEl.textContent = T('mix.seconds', { sec: ((span.len / sampleRate)).toFixed(1) });
+      neighborsEl.textContent = neighborsText(selectedIndex);
+
+      for (const field of ['gainDb', 'lowDb', 'highDb', 'fadeInMs', 'fadeOutMs', 'joinMs']) {
+        const ref = fieldRefs[field];
+        const limits = limitsFor(field, selectedIndex, layout, sampleRate);
+        ref.input.min = String(limits.min);
+        ref.input.max = String(limits.max);
+        const value = fieldValue(field, selectedIndex, items, layout, sampleRate);
+        // 换段时即使输入框仍有焦点也必须刷新，否则旧值会被提交到新段。
+        if (active !== ref.input || ref.boundId !== String(item.id)) {
+          ref.input.value = displayFieldValue(field, value);
+        }
+        ref.boundId = String(item.id);
+        const disabled = field === 'joinMs'
+          ? selectedIndex === 0
+          : !!item.silent;
+        ref.input.disabled = disabled;
+        ref.name.textContent = field === 'joinMs'
+          ? (item.joinMs == null ? T('mix.joinInherited') : T('mix.join'))
+          : T(FIELDS[field].labelKey);
+        ref.unit.textContent = field === 'joinMs'
+          ? (selectedIndex === 0 ? T('mix.noJoin') : msUnit)
+          : (FIELDS[field].kind === 'db' ? 'dB' : msUnit);
+        if (field === 'joinMs' && ref.follow) {
+          ref.follow.hidden = selectedIndex === 0 || item.joinMs == null;
+        }
+      }
+      joinHint.hidden = selectedIndex === 0;
+      preview.disabled = selectedIndex === 0 || !onPreviewSeam;
+      preview.setAttribute('aria-label', T('mix.previewSeamAria', {
+        from: segName(selectedIndex - 1),
+        to: segName(selectedIndex),
+      }));
+      statusEl.textContent = T('mix.status', {
+        letter: letterOf(selectedIndex),
+        name: itemName(selectedIndex),
+        from: formatClock(span.at / sampleRate),
+        to: formatClock((span.at + span.len) / sampleRate),
+      });
+    }
+
+    function renderAxes() {
+      axis.textContent = '';
+      if (!items.length) return;
+      const total = layout.totalSamples;
+      for (let i = 0; i < items.length; i++) {
+        const span = layout.spans[i];
+        const pct = percentOf(span.at, total);
+        const tick = el(doc, 'span', 'mv-tick' + (i === 0 ? ' is-start' : ''), formatClock(span.at / sampleRate));
+        tick.style.left = pct + '%';
+        axis.appendChild(tick);
+      }
+      const endTick = el(doc, 'span', 'mv-tick is-end', formatClock(total / sampleRate));
+      endTick.style.left = '100%';
+      axis.appendChild(endTick);
+    }
+
+    function updatePlayhead() {
+      if (playhead.__sample == null) {
+        playhead.hidden = true;
+        return;
+      }
+      playhead.hidden = false;
+      playhead.style.left = percentOf(playhead.__sample, layout.totalSamples) + '%';
+    }
+
+    function applyData(nextLayout, nextItems) {
+      const focus = captureFocus();
+      const nextL = normalizeLayout(nextLayout);
+      const nextI = normalizeItems(nextItems, nextL, sampleRate);
+      const structureSame = items.length === nextI.length
+        && items.every((it, i) => String(it.id) === String(nextI[i].id));
+      items = nextI;
+      layout = nextL;
+      selectedIndex = indexOfId(items, selectedId);
+      if (selectedIndex < 0) selectedIndex = items.length ? 0 : -1;
+      if (selectedIndex >= 0) selectedId = items[selectedIndex].id;
+      if (structureSame) updateSegments(); else rebuildSegments();
+      updateJumpVisibility();
+      updateSummary();
+      renderAxes();
+      updateInspector();
+      updatePlayhead();
+      restoreFocus(focus);
+    }
+
+    function commit(field, index, value) {
+      if (destroyed) return;
+      const limits = limitsFor(field, index, layout, sampleRate);
+      const v = clampField(field, value, limits);
+      if (v == null) return;
+      const current = fieldValue(field, index, items, layout, sampleRate);
+      if (v === current) {
+        paintHandle(index, field, v);
+        return;
+      }
+      items[index][field] = v;
+      paintHandle(index, field, v);
+      if (selectedIndex === index) updateInspector();
+      if (onPatch) onPatch(items[index].id, { [field]: v });
+    }
+
+    // 显式恢复「跟随全局」：0 是硬切，null 才表示继承，两者不能混用。
+    function resetJoin(index) {
+      if (destroyed || index <= 0) return;
+      const item = items[index];
+      if (!item || item.joinMs == null) return;
+      item.joinMs = null;
+      paintHandle(index, 'joinMs', joinValue(index, items, layout, sampleRate));
+      if (selectedIndex === index) updateInspector();
+      if (onPatch) onPatch(item.id, { joinMs: null });
+    }
+
+    function commitInput(field) {
+      const ref = fieldRefs[field];
+      if (!ref || selectedIndex < 0) return;
+      const limits = limitsFor(field, selectedIndex, layout, sampleRate);
+      const parsed = parseFloat(ref.input.value);
+      const next = Number.isFinite(parsed) ? clampField(field, parsed, limits) : null;
+      if (next == null) {
+        ref.input.value = displayValue(field);
+        return;
+      }
+      ref.input.value = displayFieldValue(field, next);
+      commit(field, selectedIndex, next);
+    }
+
+    function userSelect(index) {
+      if (index === selectedIndex || !items[index]) return;
+      selectedIndex = index;
+      selectedId = items[index].id;
+      updateSegments();
+      updateInspector();
+      if (onSelect) onSelect(items[index].id);
+    }
+
+    function onHandleKey(e, index, field) {
+      const item = items[index];
+      if (!item || (item.silent && field !== 'joinMs')) return;
+      if (limitsFor(field, index, layout, sampleRate).max <= 0) return;
+      const limits = limitsFor(field, index, layout, sampleRate);
+      const current = fieldValue(field, index, items, layout, sampleRate);
+      const next = stepHandleValue(field, e.key, e.shiftKey, current, limits);
+      if (next == null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      commit(field, index, next);
+    }
+
+    function onHandleDown(e, index, field, handle) {
+      if (destroyed) return;
+      if (items[index] && items[index].silent && field !== 'joinMs') return;
+      if (handle.getAttribute('aria-disabled') === 'true') return;
+      if (e.button != null && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = lane.getBoundingClientRect ? lane.getBoundingClientRect() : { width: 0 };
+      const msPerPx = pxToMs(layout.totalSamples, sampleRate, rect.width);
+      const dir = field === 'fadeOutMs' ? -1 : 1;
+      const start = fieldValue(field, index, items, layout, sampleRate);
+      dragging = {
+        field, index, handle, startX: e.clientX, start, value: start, msPerPx, dir, changed: false,
+      };
+      handle.classList.add('is-dragging');
+      if (typeof handle.setPointerCapture === 'function' && e.pointerId != null) {
+        try { handle.setPointerCapture(e.pointerId); } catch (err) { /* 无指针捕获时仍可拖动 */ }
+      }
+
+      function onMove(ev) {
+        if (!dragging) return;
+        const limits = limitsFor(field, index, layout, sampleRate);
+        const next = clampField(field, dragging.start + (ev.clientX - dragging.startX) * dir * msPerPx, limits);
+        if (next == null || next === dragging.value) return;
+        dragging.value = next;
+        dragging.changed = true;
+        paintHandle(index, field, next);
+      }
+      function cleanup() {
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onCancel);
+        doc.removeEventListener('keydown', onEsc);
+        handle.classList.remove('is-dragging');
+        if (typeof handle.releasePointerCapture === 'function' && e.pointerId != null) {
+          try { handle.releasePointerCapture(e.pointerId); } catch (err) { /* 已释放 */ }
+        }
+        handle.removeAttribute('data-dragging');
+      }
+      function onUp() {
+        const done = dragging;
+        dragging = null;
+        cleanup();
+        if (done && done.changed) commit(field, index, done.value);
+      }
+      function onCancel() {
+        const done = dragging;
+        dragging = null;
+        cleanup();
+        if (done) paintHandle(done.index, done.field, done.start);
+      }
+      function onEsc(ev) {
+        if (!dragging || ev.key !== 'Escape') return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        onCancel();
+      }
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onCancel);
+      doc.addEventListener('keydown', onEsc);
+      handle.setAttribute('data-dragging', '1');
+    }
+
+    updateSummary();
+    rebuildSegments();
+    renderAxes();
+    updateInspector();
+
+    return {
+      root,
+      setLayout(nextLayout) { if (!destroyed) applyData(nextLayout, items); },
+      setItems(nextItems) { if (!destroyed) applyData(layout, nextItems); },
+      setData(nextLayout, nextItems, nextSampleRate) {
+        if (destroyed) return;
+        const sr = Number(nextSampleRate);
+        if (Number.isFinite(sr) && sr > 0) sampleRate = sr;
+        applyData(nextLayout, nextItems);
+      },
+      setSelected(id) {
+        if (destroyed) return false;
+        const index = indexOfId(items, id);
+        if (index < 0 || index === selectedIndex) return false;
+        selectedIndex = index;
+        selectedId = items[index].id;
+        updateSegments();
+        updateInspector();
+        return true;
+      },
+      getSelected() { return selectedIndex >= 0 ? items[selectedIndex].id : null; },
+      setPlayhead(sample) {
+        const v = sample == null ? null : Number(sample);
+        playhead.__sample = Number.isFinite(v) ? v : null;
+        updatePlayhead();
+      },
+      destroy() {
+        destroyed = true;
+        dragging = null;
+        if (root.parentNode) root.parentNode.removeChild(root);
+      },
+    };
+  }
+
+  return {
+    create,
+    // 常量（供集成与测试使用）
+    FADE_MAX_MS,
+    GAIN_DB_MIN,
+    GAIN_DB_MAX,
+    EQ_DB_MIN,
+    EQ_DB_MAX,
+    // 纯函数
+    normalizeLayout,
+    normalizeItems,
+    limitsFor,
+    clampField,
+    joinValue,
+    fieldValue,
+    stepHandleValue,
+    pxToMs,
+    percentOf,
+    seamInfo,
+    formatClock,
+    formatDb,
+    letterOf,
+  };
+});

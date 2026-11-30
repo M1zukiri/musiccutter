@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PR04 成片尺检查器 fixture</title>
+<style>
+  :root { --paper: #d2e5de; --panel: #f8faf5; --ink: #173543; --mute: #4b646a; --line: #afc2bd; --accent: #145da2; }
+  html, body { margin: 0; background: var(--paper); color: var(--ink); }
+  body { font: 14px/1.5 "Microsoft YaHei", "PingFang SC", sans-serif; padding: 16px; }
+  #stage { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .fixture-panel { border: 1px solid var(--line); border-radius: 3px; background: var(--panel); padding: 10px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .row button { padding: 3px 10px; border: 1px solid var(--line); border-radius: 2px; background: transparent; color: inherit; cursor: pointer; font: inherit; }
+  .row button:hover { border-color: var(--accent); color: var(--accent); }
+  #mixLog, #perfOut { margin: 0; max-height: 150px; overflow: auto; white-space: pre-wrap; font: 12px/1.45 Consolas, monospace; color: var(--mute); }
+  .log-head { margin: 0 0 4px; font-size: 12px; color: var(--mute); }
+</style>
+</head>
+<body>
+<main id="stage">
+  <div id="mixEditor"></div>
+  <section class="fixture-panel">
+    <div class="row">
+      <button id="reorder" type="button">交换 B/C（重排）</button>
+      <button id="seam" type="button">试听当前接缝</button>
+      <button id="tiny" type="button">加 0.9% 微段</button>
+      <button id="make200" type="button">造 200 段</button>
+      <button id="bump200" type="button">增量更新 200 段 ×20</button>
+      <button id="reset4" type="button">还原 4 段</button>
+    </div>
+    <p class="log-head">回调日志（选段 / patch / 接缝试听）</p>
+    <pre id="mixLog">（空）</pre>
+    <pre id="perfOut"></pre>
+  </section>
+</main>
+
+<script src="../src/mixView.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var SAMPLE_RATE = 48000;
+  var JOIN_DEFAULT_SAMPLES = 1440; // 全局接缝 30 ms
+  var STRINGS = {
+    'mix.title': '成片尺',
+    'mix.summary': '成片尺 · {count} 段 · {duration}',
+    'mix.laneLabel': '成片尺，选中段显示检查器',
+    'mix.empty': '还没有拼接段',
+    'mix.inspector': '选段检查器',
+    'mix.derived': '按小节记录 · 时间为派生值',
+    'mix.sourceBars': '原曲小节',
+    'mix.sourcePos': '原曲位置',
+    'mix.mixPos': '成片位置',
+    'mix.duration': '片段时长',
+    'mix.neighbors': '前后段',
+    'mix.none': '—',
+    'mix.silent': '静音',
+    'mix.untitled': '未命名',
+    'mix.gain': '增益',
+    'mix.low': '低架 200 Hz',
+    'mix.high': '高架 4 kHz',
+    'mix.fadeIn': '淡入',
+    'mix.fadeOut': '淡出',
+    'mix.join': '接缝',
+    'mix.joinInherited': '接缝（全局）',
+    'mix.joinFollow': '跟随全局',
+    'mix.joinFollowAria': '接缝恢复跟随全局',
+    'mix.jumpLabel': '全部段（极短段入口）',
+    'mix.joinHint': '0 为硬切；显示全局值时表示未单段设置',
+    'mix.noJoin': '首段无接缝',
+    'mix.previewSeam': '试听接缝',
+    'mix.previewSeamAria': '试听 {from} 到 {to} 的接缝',
+    'mix.handleFadeIn': '{name} 淡入',
+    'mix.handleFadeOut': '{name} 淡出',
+    'mix.handleJoin': '{name} 接缝',
+    'mix.msValue': '{ms} 毫秒',
+    'mix.msUnit': '毫秒',
+    'mix.seconds': '{sec} 秒',
+    'mix.segAria': '{letter} {name}，{from} 到 {to}',
+    'mix.status': '已选 {letter} {name}：{from} 到 {to}'
+  };
+
+  function T(key, params) {
+    var s = STRINGS[key] != null ? STRINGS[key] : key;
+    if (!params) return s;
+    return s.replace(/\{(\w+)\}/g, function (m, k) {
+      return params[k] != null ? String(params[k]) : m;
+    });
+  }
+
+  var seed = [
+    { id: 'a', name: '引子', samples: 192000, fadeInMs: 0, fadeOutMs: 0, gainDb: 0,
+      source: { label: '第 1–2 小节', startSec: 0, endSec: 4 } },
+    { id: 'b', name: '重拍', samples: 192000, fadeInMs: 300, fadeOutMs: 300, gainDb: 1,
+      source: { label: '第 3–4 小节', startSec: 4, endSec: 8 } },
+    { id: 'c', name: '间奏', samples: 96000, silent: true, joinMs: 0 },
+    { id: 'd', name: '回引', samples: 48000, fadeInMs: 200, fadeOutMs: 400,
+      source: { label: '第 7 小节', startSec: 24, endSec: 25 } }
+  ];
+
+  var items = [];
+  var view = null;
+  var events = [];
+  var perf = {};
+
+  var logEl = document.getElementById('mixLog');
+  var perfEl = document.getElementById('perfOut');
+
+  // 深拷贝：onPatch 回写的是同一批对象，浅拷贝会让复位基线被污染。
+  function cloneItems(list) {
+    return list.map(function (it) {
+      var copy = {};
+      Object.keys(it).forEach(function (k) { copy[k] = it[k]; });
+      if (it.source) copy.source = { label: it.source.label, startSec: it.source.startSec, endSec: it.source.endSec };
+      return copy;
+    });
+  }
+
+  function clock(sec) {
+    if (!isFinite(sec) || sec < 0) return '—';
+    var m = Math.floor(sec / 60);
+    var s = sec - m * 60;
+    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+  }
+
+  function layoutOf(list) {
+    var at = 0;
+    var spans = list.map(function (it, i) {
+      var overlap = i === 0 ? 0
+        : (it.joinMs != null ? Math.round(it.joinMs * SAMPLE_RATE / 1000) : JOIN_DEFAULT_SAMPLES);
+      if (i > 0) at = Math.max(0, at - overlap);
+      var span = { at: at, len: it.samples, overlap: i === 0 ? 0 : overlap };
+      at += it.samples;
+      return span;
+    });
+    var last = spans[spans.length - 1];
+    return { totalSamples: last ? last.at + last.len : 0, spans: spans };
+  }
+
+  function publicItems(list) {
+    return list.map(function (it) {
+      var copy = {
+        id: it.id,
+        name: it.name,
+        silent: !!it.silent,
+        gainDb: it.gainDb || 0,
+        lowDb: it.lowDb || 0,
+        highDb: it.highDb || 0,
+        fadeInMs: it.fadeInMs || 0,
+        fadeOutMs: it.fadeOutMs || 0
+      };
+      if (it.joinMs != null) copy.joinMs = it.joinMs;
+      if (it.source) copy.source = it.source;
+      return copy;
+    });
+  }
+
+  function renderLog() {
+    if (!events.length) { logEl.textContent = '（空）'; return; }
+    logEl.textContent = events.slice(-14).map(function (e) { return JSON.stringify(e); }).join('\n');
+  }
+
+  function record(entry) {
+    events.push(entry);
+    renderLog();
+  }
+
+  function boot(list, selectedId) {
+    items = list;
+    if (view) view.destroy();
+    view = window.MC.mixView.create(document.getElementById('mixEditor'), {
+      sampleRate: SAMPLE_RATE,
+      layout: layoutOf(items),
+      items: publicItems(items),
+      selectedId: selectedId || items[0].id,
+      T: T,
+      onSelect: function (id) { record({ type: 'select', id: id }); },
+      onPatch: function (id, patch) {
+        var target = null;
+        items.forEach(function (it) { if (it.id === id) target = it; });
+        if (target) Object.keys(patch).forEach(function (k) { target[k] = patch[k]; });
+        record({ type: 'patch', id: id, patch: patch });
+      },
+      onPreviewSeam: function (seam) {
+        record({ type: 'preview', seam: seam });
+        view.setPlayhead(seam.atSample);
+      }
+    });
+    window.__mixView = view;
+    window.__mixViewItems = items;
+    window.__mixViewReady = true;
+    window.__mixViewLayout = layoutOf(items);
+  }
+
+  document.getElementById('reorder').addEventListener('click', function () {
+    if (items.length < 3) return;
+    var tmp = items[1];
+    items[1] = items[2];
+    items[2] = tmp;
+    var selected = view.getSelected();
+    var t0 = performance.now();
+    view.setData(layoutOf(items), publicItems(items));
+    perf.reorderMs = performance.now() - t0;
+    record({ type: 'reorder', order: items.map(function (it) { return it.id; }), selected: selected });
+    view.setSelected(selected);
+    perfEl.textContent = '重排耗时 ' + perf.reorderMs.toFixed(1) + ' ms';
+  });
+
+  document.getElementById('seam').addEventListener('click', function () {
+    var btn = document.querySelector('.mv-preview');
+    if (btn && !btn.disabled) btn.click();
+  });
+
+  function tinyList() {
+    var list = cloneItems(seed);
+    list.push({ id: 'e', name: '微段', samples: 4800, fadeInMs: 0, fadeOutMs: 0,
+      source: { label: '第 9 小节', startSec: 32, endSec: 32.1 } });
+    return list;
+  }
+
+  document.getElementById('tiny').addEventListener('click', function () {
+    var list = tinyList();
+    items = list;
+    view.setData(layoutOf(list), publicItems(list));
+    window.__mixViewItems = items;
+    window.__mixViewLayout = layoutOf(items);
+    record({ type: 'tiny' });
+  });
+
+  function makeGroup(n) {
+    var list = [];
+    for (var i = 0; i < n; i++) {
+      list.push({
+        id: 'g' + i,
+        name: '段 ' + (i + 1),
+        samples: 4800,
+        fadeInMs: 0,
+        fadeOutMs: 0
+      });
+    }
+    return list;
+  }
+
+  document.getElementById('make200').addEventListener('click', function () {
+    var list = makeGroup(200);
+    var layout = layoutOf(list);
+    var t0 = performance.now();
+    view.setData(layout, publicItems(list));
+    var create = performance.now() - t0;
+    items = list;
+    window.__mixViewItems = items;
+    window.__perfCreate200 = create;
+    window.__mixViewLayout = layout;
+    perfEl.textContent = '200 段全量渲染 ' + create.toFixed(1) + ' ms';
+  });
+
+  function nextFrame() {
+    return new Promise(function (resolve) { requestAnimationFrame(function () { resolve(); }); });
+  }
+
+  document.getElementById('bump200').addEventListener('click', function () {
+    if (!window.__mixViewItems || window.__mixViewItems.length !== 200) {
+      perfEl.textContent = '先造 200 段';
+      return;
+    }
+    var list = window.__mixViewItems;
+    var lane = document.querySelector('.mv-lane');
+    var inPlace = { addedSegs: 0, removedSegs: 0, textNodes: 0 };
+    var control = { addedSegs: 0, removedSegs: 0, textNodes: 0 };
+    var phase = inPlace;
+    function collect(records, target) {
+      records.forEach(function (r) {
+        var i;
+        for (i = 0; i < r.addedNodes.length; i++) {
+          var n = r.addedNodes[i];
+          if (n.nodeType !== 1) { target.textNodes++; continue; }
+          if (n.classList && n.classList.contains('mv-seg')) target.addedSegs++;
+        }
+        for (i = 0; i < r.removedNodes.length; i++) {
+          var m = r.removedNodes[i];
+          if (m.nodeType !== 1) { target.textNodes++; continue; }
+          if (m.classList && m.classList.contains('mv-seg')) target.removedSegs++;
+        }
+      });
+    }
+    var observer = window.MutationObserver ? new MutationObserver(function (records) { collect(records, phase); }) : null;
+    if (observer) observer.observe(lane, { childList: true, subtree: true });
+    window.__mvBumpMs = [];
+    window.__mvBumpDone = false;
+    (async function () {
+      for (var round = 0; round < 20; round++) {
+        var t = performance.now();
+        var changed = list.map(function (it) {
+          return { id: it.id, name: it.name + (round === 0 ? '' : '·'), samples: it.samples, fadeInMs: 0, fadeOutMs: 0 };
+        });
+        view.setItems(publicItems(changed));
+        window.__mvBumpMs.push(performance.now() - t);
+      }
+      await nextFrame();
+      if (observer) collect(observer.takeRecords(), phase);
+      // 负对照：真正重建段列表时必须能测到节点增减，否则上面的 0 是无意义断言。
+      phase = control;
+      view.setData(layoutOf(list.slice(0, 3)), publicItems(list.slice(0, 3)));
+      await nextFrame();
+      if (observer) collect(observer.takeRecords(), phase);
+      if (observer) observer.disconnect();
+      view.setData(layoutOf(list), publicItems(list));
+      window.__mvBumpMutations = { inPlace: inPlace, control: control };
+      window.__mvBumpDone = true;
+      perfEl.textContent = '200 段增量 ×20：平均 ' + (window.__mvBumpMs.reduce(function (a, b) { return a + b; }, 0) / 20).toFixed(2)
+        + ' ms，段重建 +' + inPlace.addedSegs + '/−' + inPlace.removedSegs + '（负对照 +' + control.addedSegs + '）';
+    })();
+  });
+
+  document.getElementById('reset4').addEventListener('click', function () {
+    events = [];
+    boot(cloneItems(seed), 'a');
+    perfEl.textContent = '';
+    record({ type: 'reset' });
+  });
+
+  boot(cloneItems(seed), 'a');
+  var tiny = tinyList();
+  window.__mixViewTinyLayout = layoutOf(tiny);
+  window.__mixViewTinyItems = tiny;
+  window.__mixViewApi = { T: T, layoutOf: layoutOf, publicItems: publicItems, cloneItems: cloneItems };
+})();
+</script>
+</body>
+</html>

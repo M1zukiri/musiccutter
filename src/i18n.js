@@ -4,9 +4,9 @@
  *
  * strings.json 是唯一编辑源；build.py 打包时把占位符 '__I18N__' 替换为文档
  * 序列化对象（与 footer.js 的 README/版本注入同机制）。src 模式（直接打开
- * index.html）下回退：静态文字保留 HTML 原文（data-i18n 缺字典不覆盖），
- * 动态文案 T() 返回 key 名（便于发现漏配）；Node 测试环境自动读取
- * ../strings.json。
+ * index.html）下浏览器同步读取根目录 strings.json；读取失败（file://、404、
+ * 跨域）静默回退空字典，静态文字保留 HTML 原文、动态文案 T() 返回 key 名；
+ * Node 测试环境自动读取 ../strings.json。
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
@@ -22,7 +22,7 @@
 
   let dict = null;
 
-  /** 取当前文案字典（注入 > Node 文件 > 空）。 */
+  /** 取当前文案字典（注入 > 浏览器 dev 读取 > Node 文件 > 空）。 */
   function dictOf() {
     if (dict) return dict;
     if (I18N_SOURCE && I18N_SOURCE[0] !== '_') {
@@ -30,6 +30,18 @@
     } else if (typeof module === 'object' && module.exports) {
       try {
         dict = require('../strings.json'); // Node 测试环境
+      } catch (e) {
+        dict = {};
+      }
+    } else if (typeof XMLHttpRequest !== 'undefined' && typeof location === 'object'
+      && location && location.protocol !== 'file:') {
+      // 开发页（index.html 在根目录）：同步读取 strings.json；失败静默回退空字典
+      // file:// 下同步 XHR 必被拦且会在控制台留错，直接跳过（该场景本就不支持开发页）
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', 'strings.json', false);
+        xhr.send(null);
+        if (xhr.status >= 200 && xhr.status < 300) dict = JSON.parse(xhr.responseText);
       } catch (e) {
         dict = {};
       }

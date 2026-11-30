@@ -8,6 +8,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const s = require('../src/settings.js');
+const dict = require('../strings.json');
 
 test('msToHop 换算与边界 clamp', () => {
   assert.equal(s.msToHop(23.2), 512); // 标准档 512
@@ -33,6 +34,9 @@ test('validateField 各键合法值', () => {
   assert.equal(s.validateField('hop', 512), true);
   assert.equal(s.validateField('hop', 64), true);
   assert.equal(s.validateField('hop', 2048), true);
+  assert.equal(s.validateField('crossfadeMs', 0), true);
+  assert.equal(s.validateField('crossfadeMs', 30), true);
+  assert.equal(s.validateField('crossfadeMs', 1000), true);
   assert.equal(s.validateField('sensitivity', 0.5), true);
   assert.equal(s.validateField('minBpm', 1), true);
   assert.equal(s.validateField('maxBpm', 600), true);
@@ -48,6 +52,10 @@ test('validateField 各键非法值', () => {
   assert.equal(s.validateField('hop', 512.5), false); // 必须整数
   assert.equal(s.validateField('hop', 63), false);
   assert.equal(s.validateField('hop', 2049), false);
+  assert.equal(s.validateField('crossfadeMs', -1), false);
+  assert.equal(s.validateField('crossfadeMs', 1001), false);
+  assert.equal(s.validateField('crossfadeMs', NaN), false);
+  assert.equal(s.validateField('crossfadeMs', '30'), false);
   assert.equal(s.validateField('sensitivity', -0.1), false);
   assert.equal(s.validateField('sensitivity', 1.1), false);
   assert.equal(s.validateField('minBpm', 0), false);
@@ -83,7 +91,7 @@ test('DEFAULT_VALUES 与 store.js 默认一致（10 键）', () => {
 
 test('FIELD_DEFS 覆盖全部 10 个 store 键且 help 文案非空', () => {
   const keys = s.FIELD_DEFS.map((f) => f.key);
-  for (const k of ['hop', 'sensitivity', 'minBpm', 'maxBpm', 'videoExtract', 'captureRate', 'followMs', 'renderScale', 'theme']) {
+  for (const k of ['hop', 'sensitivity', 'minBpm', 'maxBpm', 'videoExtract', 'captureRate', 'followMs', 'renderScale', 'theme', 'crossfadeMs']) {
     assert.ok(keys.includes(k), '缺少字段定义：' + k);
   }
   for (const f of s.FIELD_DEFS) {
@@ -92,6 +100,19 @@ test('FIELD_DEFS 覆盖全部 10 个 store 键且 help 文案非空', () => {
       assert.ok(typeof f.number.min === 'number' && typeof f.number.max === 'number', '数字框范围缺失：' + f.key);
     }
   }
+});
+
+test('全局交叉淡化：0 有效、默认 30、范围 0–1000 且文案单源', () => {
+  assert.equal(s.DEFAULT_VALUES.crossfadeMs, 30);
+  const f = s.FIELD_DEFS.find((x) => x.key === 'crossfadeMs');
+  assert.ok(f, 'FIELD_DEFS 缺少 crossfadeMs 字段');
+  assert.equal(f.control, 'number');
+  assert.deepEqual([f.number.min, f.number.max, f.number.step], [0, 1000, 5]);
+  assert.equal(f.label, dict.settings.crossfade.label);
+  assert.equal(f.desc, dict.settings.crossfade.desc);
+  assert.equal(f.number.unit, dict.settings.crossfade.unit);
+  assert.equal(f.help.range, dict.settings.crossfade.helpRange);
+  assert.equal(f.help.recommend, dict.settings.crossfade.helpRecommend);
 });
 
 test('主题字段：validateField 枚举校验与 FIELD_DEFS 定义（主题系统）', () => {

@@ -3,22 +3,19 @@
  * metronome.js — 节拍器时间规划纯逻辑（无 WebAudio 依赖，Node 可测）。
  *
  * 拍点语义：
- *   - BPM 按「每分钟若干个单位音符」定义（4/4 → 四分音符/分；6/8 → 八分音符/分）；
- *     一拍时长 beatDur = 60 / bpm；
- *   - noteUnit（几分音符）决定拍点密度：拍点间隔 clickInterval = beatDur × unitBeat / noteUnit，
- *     其中 unitBeat = 拍号分母（4/4→4，6/8→8）；noteUnit 默认 = unitBeat（一拍一点）；
- *   - 小节起点 = 段起点 + m × barDur（barDur = beatDur × beatsPerBar），每小节第一个拍点为重音；
+ *   - BPM 固定以四分音符计；音符分母 d 对应间隔为 (60 / bpm) × 4/d。
+ *   - 小节起点恒为重音，音符跨小节时在下一小节重新起拍。
  *   - 段参数（bpm/beatsPerBar/beatUnit/barDur）来自网格 segments（buildGrid 产物），
  *     拍点跨段时以段边界（小节线）为边界重新起拍。
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('./musicTime.js'));
   } else {
     global.MC = global.MC || {};
-    global.MC.metronome = factory();
+    global.MC.metronome = factory(global.MC.musicTime);
   }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, function (musicTime) {
   'use strict';
 
   const EPS = 1e-6;
@@ -34,22 +31,21 @@
     return unitBeatOf(seg);
   }
 
-  /** 一拍时长（秒）：beatDur = 60 / bpm。 */
+  /** 拍号分母所指音符的时长。 */
   function beatDurOf(seg) {
     const bpm = seg && seg.bpm > 0 ? seg.bpm : 120;
-    return 60 / bpm;
+    return musicTime.beatSeconds(bpm, unitBeatOf(seg));
   }
 
   /** 拍点间隔（秒）：beatDur × 拍号分母 / 音符单位。 */
   function clickInterval(seg, noteUnit) {
     const nu = noteUnitDefault(seg, noteUnit);
-    return beatDurOf(seg) * unitBeatOf(seg) / nu;
+    return musicTime.beatSeconds(seg && seg.bpm > 0 ? seg.bpm : 120, nu);
   }
 
   /** 小节时长（秒）：barDur = beatDur × beatsPerBar。 */
   function barDurOf(seg) {
-    if (seg && seg.barDur > 0) return seg.barDur;
-    return beatDurOf(seg) * ((seg && seg.beatsPerBar > 0) ? seg.beatsPerBar : 4);
+    return musicTime.barSeconds(seg && seg.bpm > 0 ? seg.bpm : 120, seg && seg.beatsPerBar > 0 ? seg.beatsPerBar : 4, unitBeatOf(seg));
   }
 
   /** t 所在的网格段（segments 按时间顺序，段含 startTime/endTime）；无网格返回 null。 */
@@ -57,11 +53,29 @@
     if (!segments || !segments.length) return null;
     let hit = null;
     for (const seg of segments) {
-      if (t >= seg.startTime - EPS && t < seg.endTime + EPS) hit = seg; // 边界容忍：取最晚命中，段间边界归属下一段
+      if (t >= seg.startTime && t < seg.endTime) hit = seg; // 段间边界归属下一段
     }
     // 网格前/后：前后取最近段（播放起点可能略早于首个 onset）
     if (!hit && t < segments[0].startTime) return segments[0];
     return hit || segments[segments.length - 1];
+  }
+
+  function nextInBar(start, end, t, bar, interval) {
+    if (t < start) return start < end ? { t: start, accent: true } : null;
+    if (t >= end) return null;
+    let barIndex = Math.floor((t - start) / bar);
+    if (start + barIndex * bar > t) barIndex--;
+    else if (start + (barIndex + 1) * bar <= t) barIndex++;
+    const downbeat = start + barIndex * bar;
+    const nextBar = start + (barIndex + 1) * bar;
+    let k = Math.floor((t - downbeat) / interval);
+    if (downbeat + k * interval <= t) k++;
+    if (downbeat + k * interval <= t) k++;
+    const beat = downbeat + k * interval;
+    const tol = 8 * Number.EPSILON * Math.max(1, Math.abs(beat), Math.abs(nextBar));
+    const accent = beat >= nextBar - tol;
+    const next = accent ? nextBar : beat;
+    return next > t && next < end - tol ? { t: next, accent } : null;
   }
 
   /**
@@ -72,15 +86,8 @@
   function nextClick(segments, t, noteUnit) {
     if (!segments || !segments.length) return null;
     const seg = segmentAt(segments, t);
-    const ci = clickInterval(seg, noteUnit);
-    const bar = barDurOf(seg);
-    // 从段起点起算的拍点序号 k；k=0 即段起点（小节首拍）
-    const k = Math.floor((t - seg.startTime) / ci + EPS) + 1;
-    const t2 = seg.startTime + k * ci;
-    if (t2 < seg.endTime - EPS) {
-      const inBar = (k * ci) % bar;
-      return { t: t2, accent: inBar < EPS || bar - inBar < EPS };
-    }
+    const click = nextInBar(seg.startTime, seg.endTime, t, barDurOf(seg), clickInterval(seg, noteUnit));
+    if (click) return click;
     // 拍点跨出段尾 → 下一段起点（小节线，重音）
     const nxt = segments[segments.indexOf(seg) + 1];
     return nxt ? { t: nxt.startTime, accent: true } : null;
@@ -89,12 +96,12 @@
   /** 收集 [fromT, toT] 内的拍点序列（含 fromT 所在拍点），测试与调试用。 */
   function planClicks(segments, fromT, toT, noteUnit) {
     const out = [];
-    let t = fromT;
+    let t = fromT - EPS;
     for (let guard = 0; guard < 10000; guard++) {
-      const n = nextClick(segments, t - EPS, noteUnit);
-      if (!n || n.t > toT + EPS) break;
+      const n = nextClick(segments, t, noteUnit);
+      if (!n || n.t <= t || n.t > toT + EPS) break;
       out.push(n);
-      t = n.t + EPS;
+      t = n.t;
     }
     return out;
   }
@@ -124,7 +131,7 @@
   }
 
   /**
-   * 静音段（音乐单位 bar/beat）拍点合成：段起点（mix 轴）起，步长 = 60/bpm×拍号分母/音符单位；
+   * 静音段（音乐单位 bar/beat）拍点合成：段起点（mix 轴）起，步长 = 60/bpm×4/音符单位；
    * 重音 = 段内小节边界（k=0 段起点恒重音——静音段的音乐世界从自己开始）；
    * 时间单位（sec）或 t 超出段尾返回 null（不打点）。
    */
@@ -138,18 +145,37 @@
     const bar = barDurOf(seg);
     const start = startMix != null ? startMix : 0;
     const end = start + item.durationSec;
-    if (!(ci > 0) || tMix >= end - EPS) return null;
-    // +EPS 容差：非 2 幂步长（如 0.4s）的浮点误差可能使 (tMix-start)/ci 略小于整数，
-    // floor 拉回上一个拍点导致"不前进"死循环（nextClick 同一做法）
-    const k = Math.floor((tMix - start) / ci + EPS) + 1;
-    const t2 = start + k * ci;
-    if (t2 >= end - EPS) return null;
-    const rel = k * ci;
-    const inBar = rel % bar;
-    return { t: t2, accent: inBar < EPS || bar - inBar < EPS };
+    return nextInBar(start, end, tMix, bar, ci);
+  }
+
+  /** 按采样布局逐段排程 [from, to)，重叠区只归进入段；原曲坐标与静音段时钟独立。 */
+  function mixClicks(timeline, items, sampleRate, segments, from, to, noteUnit) {
+    const { parts, layout } = timeline;
+    const out = [];
+    const byId = new Map(items.map(item => [item.id, item]));
+    for (let i = 0; i < layout.spans.length; i++) {
+      const start = layout.spans[i].at / sampleRate;
+      if (start >= to) break;
+      const end = (layout.spans[i + 1]?.at ?? layout.totalSamples) / sampleRate;
+      if (end <= from || end <= start) continue;
+      const part = parts[i], item = byId.get(part.id) || items[i];
+      const origin = part.silent ? start : part.start / sampleRate;
+      const lo = Math.max(from, start), hi = Math.min(to, end);
+      let after = origin + (lo - start) - EPS;
+      while (true) {
+        const n = part.silent ? nextClickInSilent(item, start, after, noteUnit) : nextClick(segments, after, noteUnit);
+        if (!n || !(n.t > after)) break;
+        const mt = start + (n.t - origin);
+        if (mt >= hi) break;
+        if (mt >= lo) out.push({ t: mt, accent: n.accent });
+        after = n.t;
+      }
+    }
+    return out;
   }
 
   return {
+    mixClicks,
     unitBeatOf,
     noteUnitDefault,
     beatDurOf,

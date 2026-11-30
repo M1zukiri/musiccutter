@@ -242,5 +242,62 @@
     };
   }
 
-  return { create };
+  const T = (typeof module === 'object' && module.exports) ? require('./i18n.js').T : ((typeof MC !== 'undefined' && MC && MC.i18n) ? MC.i18n.T : (k) => k);
+  function lengthView(spec, p) {
+    const mt = typeof module === 'object' && module.exports ? require('./musicTime.js') : MC.musicTime;
+    const bar = mt.barSeconds(p.bpm, p.beatsPerBar, p.beatUnit);
+    const beat = mt.beatSeconds(p.bpm, p.beatUnit);
+    const res = p.resolution || p.beatsPerBar;
+    const cell = bar / res;
+    const qty = spec.qty, tail = spec.cells ?? 0;
+    const musical = spec.unit === 'bar';
+    const valid = Number.isFinite(qty) && qty >= 0 && (!musical || (Number.isInteger(qty) && Number.isInteger(tail) && tail >= 0 && tail < res));
+    const sec = !valid ? NaN : musical ? qty * bar + tail * cell : spec.unit === 'beat' ? qty * beat : qty;
+    const raw = sec / cell, near = Math.round(raw);
+    const n = Math.abs(raw - near) <= 8 * Number.EPSILON * Math.max(1, raw) ? near : Math.floor(raw);
+    return { sec, bars: musical ? qty : Math.floor(n / res), cells: musical ? tail : n % res, beats: sec / beat, remainder: Math.max(0, sec - n * cell), res };
+  }
+
+  // 编辑视图与真实单位独立；只有数值输入或显式固定按钮才写模型。
+  function bindLength(nodes, opts) {
+    const { mus, time, bars, cells, seconds, unit, badge, fix } = nodes;
+    let spec = { ...opts.spec };
+    let musicView = spec.unit !== 'sec';
+    if (unit) unit.value = spec.unit === 'beat' ? 'beat' : 'bar';
+    function refresh(preserve) {
+      const v = lengthView(spec, opts.params());
+      const beats = unit && unit.value === 'beat';
+      mus.checked = musicView; time.checked = !musicView;
+      bars.disabled = cells.disabled = !musicView; seconds.disabled = musicView;
+      if (unit) unit.disabled = !musicView;
+      cells.hidden = !!beats; cells.max = String(v.res - 1);
+      if (nodes.cellLabel) nodes.cellLabel.hidden = !!beats;
+      const val = (node, n) => { if (node !== preserve) node.value = Number.isFinite(n) ? String(n) : ''; };
+      val(bars, beats ? v.beats : v.bars); val(cells, v.cells); val(seconds, v.sec);
+      badge.textContent = spec.unit === 'sec' ? T('musicTime.fromSeconds') + (v.remainder > 1e-12 ? ' · +' + Number((v.remainder * 1000).toFixed(3)) + ' ms' : '') : T('musicTime.nativeGrid');
+      fix.hidden = !musicView || spec.unit !== 'sec';
+    }
+    function commit(e) {
+      const beats = unit && unit.value === 'beat';
+      spec = musicView ? { unit: beats ? 'beat' : 'bar', qty: parseFloat(bars.value), cells: beats ? 0 : parseFloat(cells.value) } : { unit: 'sec', qty: parseFloat(seconds.value), cells: 0 };
+      const v = lengthView(spec, opts.params());
+      refresh(e && e.target);
+      if (opts.onChange) opts.onChange({ ...spec }, v.sec);
+    }
+    mus.addEventListener('change', () => { musicView = true; refresh(); });
+    time.addEventListener('change', () => { musicView = false; refresh(); });
+    if (unit) unit.addEventListener('change', () => refresh());
+    for (const n of [bars, cells, seconds]) n.addEventListener(opts.event || 'change', commit);
+    fix.addEventListener('click', commit);
+    refresh();
+    return { reset(next) { spec = { ...next }; musicView = spec.unit !== 'sec'; if (unit) unit.value = spec.unit === 'beat' ? 'beat' : 'bar'; refresh(); }, refresh: () => refresh(), getSpec: () => ({ ...spec }), seconds: () => lengthView(spec, opts.params()).sec };
+  }
+  let lengthId = 0;
+  function mountLength(host, opts) {
+    const id = 'len-' + (++lengthId);
+    host.innerHTML = `<span class="seg-len"><label class="seg-len-row"><input type="radio" name="${id}" value="bars">${T('seq.unitBar')}</label><input type="number" aria-label="${T('seq.unitBar')}" class="len-bars" min="0" step="1"> + <label><input type="number" class="len-cells" min="0" step="1">${T('seq.unitCell')}</label><label class="seg-len-row"><input type="radio" name="${id}" value="dur">${T('modal.segLenSec')}</label><input type="number" aria-label="${T('modal.segLenSec')}" class="len-sec silent-dur" min="0" step="any"><small class="len-badge"></small><button type="button" class="btn-mini len-fix">${T('musicTime.fixGrid')}</button></span>`;
+    const q = s => host.querySelector(s);
+    return bindLength({ mus:q('[value="bars"]'), time:q('[value="dur"]'), bars:q('.len-bars'), cells:q('.len-cells'), seconds:q('.len-sec'), badge:q('.len-badge'), fix:q('.len-fix') }, opts);
+  }
+  return { create, lengthView, bindLength, mountLength };
 });

@@ -62,9 +62,18 @@ const segLen = await evalJs(`(() => {
   const c = document.querySelector('.seg-length .seg-len');
   if (!c) return null;
   return { bars: !!c.querySelector('input[value="bars"]'), sec: !!c.querySelector('input[value="dur"]'),
-    barsVal: c.querySelector('.len-bars').value, secVal: c.querySelector('.len-sec').value };
+    hasCells: !!c.querySelector('.len-cells'), secondsDisabled: c.querySelector('.len-sec').disabled };
 })()`);
-check('段行 radio 双行（小节数选中、秒派生禁用）', segLen && segLen.bars && segLen.sec, JSON.stringify(segLen));
+check('段长提供小节＋格和秒输入，未选中秒视图时只读', segLen && segLen.bars && segLen.sec && segLen.hasCells && segLen.secondsDisabled, JSON.stringify(segLen));
+const segLengthRoundTrip = await evalJs(`(() => {
+  const tr = document.querySelector('#segTbody tr'), q = s => tr.querySelector(s);
+  const set = (s,v) => { q(s).value=v; q(s).dispatchEvent(new Event('change',{bubbles:true})); };
+  set('.seg-beats','6'); set('.seg-unit','8'); set('.seg-res','12'); set('.len-bars','1'); set('.len-cells','1');
+  const musicalSec=q('.len-sec').value;
+  q('[value="dur"]').click(); set('.len-sec','1.623456789'); q('[value="bars"]').click(); q('[value="dur"]').click();
+  return [musicalSec,q('.len-sec').value];
+})()`);
+check('6/8@120：1 小节＋1/12 小节为 1.625 秒；精确秒不随视图取整', segLengthRoundTrip.join(',')==='1.625,1.623456789', segLengthRoundTrip);
 await cdp.click('#mCancel');
 await sleep(300);
 
@@ -96,9 +105,12 @@ await evalJs(`(() => {
 })()`);
 await sleep(400);
 const seqAfterTime = await readSeq();
-const afterTime = await evalJs("(() => { const card = document.querySelector('.seq-card'); return { edgeText: card.querySelector('.edge-start').textContent }; })()");
-check('切时间模式后主行显示时间', afterTime.edgeText.includes('0:02.0') || afterTime.edgeText.includes('0:00.0') || afterTime.edgeText.includes('0'), afterTime.edgeText);
-check('底层记录 mode=time + endTime=3', seqAfterTime[0] && seqAfterTime[0].mode === 'time' && seqAfterTime[0].endTime === 3, JSON.stringify(seqAfterTime[0]));
+const afterTime = await evalJs("(() => { const card = document.querySelector('.seq-card'); return [card.querySelector('.edge-start').textContent,card.querySelector('.edge-end').textContent]; })()");
+check('编辑终点秒值后起点仍按格，终点为 0:03.0', afterTime[0] === cardState.edgeText && afterTime[1] === '0:03.0', JSON.stringify(afterTime));
+check('两个端点独立持久化', seqAfterTime[0]?.startMode === 'bars' && seqAfterTime[0]?.endMode === 'time' && seqAfterTime[0]?.endTime === 3, JSON.stringify(seqAfterTime[0]));
+await evalJs(`document.querySelector('.seq-card input[value="bars"]').click(); true`);
+await sleep(350);
+check('仅换显示不改已保存的位置和来源', JSON.stringify(await readSeq()) === JSON.stringify(seqAfterTime));
 
 // ④ bars 模式切换回来，端点改为第 2 小节第 4 格（末格 = 4s @120）
 await evalJs(`(() => {
@@ -142,14 +154,21 @@ await cdp.click('#btnSilentAdd');
 await sleep(200);
 await evalJs(`(() => {
   const s = document.getElementById('silentSec'); s.checked = true; s.dispatchEvent(new Event('change', { bubbles: true }));
-  const q = document.getElementById('silentQtySec'); q.value = '2'; q.dispatchEvent(new Event('input', { bubbles: true }));
+  const q = document.getElementById('silentQtySec'); q.value = '2.123456789'; q.dispatchEvent(new Event('input', { bubbles: true }));
+  document.getElementById('silentMus').click();
   return true;
 })()`);
 await sleep(200);
 await cdp.click('#btnSilentOk');
 await sleep(400);
 const sil = await readSeq();
-check('静音段 radio 精确时长 → unit=sec/dur=2', sil[sil.length - 1] && sil[sil.length - 1].unit === 'sec' && sil[sil.length - 1].durationSec === 2, JSON.stringify(sil[sil.length - 1]));
+check('仅切音乐视图后添加：仍按秒保存完整精度', sil.at(-1)?.unit === 'sec' && sil.at(-1)?.durationSec === 2.123456789, JSON.stringify(sil.at(-1)));
+const silentRebuilt = await evalJs(`(() => {
+  const c=document.querySelector('.seq-card.silent .silent-length');
+  c.querySelector('input[value="bars"]').click(); c.querySelector('input[value="dur"]').click();
+  return c.querySelector('.len-sec').value;
+})()`);
+check('新建后卡片重建及反复切换仍显示原始秒值', silentRebuilt==='2.123456789', silentRebuilt);
 
 console.log(fail === 0 ? '\nVERIFY OK' : `\nVERIFY FAIL (${fail})`);
 process.exit(fail === 0 ? 0 : 1);

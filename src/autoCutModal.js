@@ -182,27 +182,46 @@
    * @param {number} time 剪切点时间（秒）
    * @returns {{start:number, end:number, span:string}} 区间与描述文案
    */
-  function listenWindow(time) {
-    const grid = getGrid ? getGrid() : null;
-    let half = 2, spanText = '2 秒';
-    if (grid && grid.bars && grid.bars.length > 1) {
-      const barDur = grid.bars[1].startTime - grid.bars[0].startTime;
-      if (barDur > 0.1) {
-        half = 1.5 * barDur;
-        spanText = '1.5 小节';
+  function listenWindow(time, grid, limit = Infinity) {
+    const segs = grid && grid.segments || [];
+    function walk(dir) {
+      let t = time, left = 1.5;
+      for (let i = dir > 0 ? 0 : segs.length - 1; i >= 0 && i < segs.length; i += dir) {
+        const s = segs[i];
+        const edge = dir > 0 ? s.endTime : s.startTime;
+        const available = dir * (edge - t);
+        if (t < s.startTime || t > s.endTime || !(available > 0 && s.barDur > 0)) continue;
+        if (left * s.barDur <= available) return t + dir * left * s.barDur;
+        left -= available / s.barDur;
+        t = edge;
       }
+      return t;
     }
-    return { start: Math.max(0, time - half), end: time + half, span: spanText };
+    const covered = segs.some(s => s.startTime <= time && time <= s.endTime);
+    return { start: Math.max(0, covered ? walk(-1) : time - 2), end: Math.min(limit, covered ? walk(1) : time + 2) };
   }
 
-  /** 段长展示：秒 +（有网格时）换算小节数。 */
-  function lenDesc(durSec) {
-    const grid = getGrid ? getGrid() : null;
-    if (grid && grid.bars && grid.bars.length > 1) {
-      const barDur = grid.bars[1].startTime - grid.bars[0].startTime;
-      if (barDur > 0.05) return fmtTime(durSec) + '（' + LEN_BARS.replace('{bars}', Math.round(durSec / barDur)) + '）';
+  function musicalLength(grid, start, end) {
+    if (!(end > start)) return null;
+    let t = start, bars = 0;
+    for (const s of grid && grid.segments || []) {
+      if (s.endTime <= t) continue;
+      if (s.startTime > t || !(s.barDur > 0)) return null;
+      const next = Math.min(end, s.endTime);
+      bars += (next - t) / s.barDur;
+      if (next === end) return bars;
+      t = next;
     }
-    return fmtTime(durSec);
+    return null;
+  }
+
+  function lenDesc(start, end) {
+    const bars = musicalLength(getGrid && getGrid(), start, end);
+    const sec = fmtTime(end - start);
+    if (bars == null) return sec;
+    const shown = +bars.toFixed(3);
+    const prefix = Math.abs(shown - bars) > 1e-9 ? '≈' : '';
+    return sec + '（' + prefix + LEN_BARS.replace('{bars}', shown) + '）';
   }
 
   /** 同步参数 UI 选中态与网格开关可见性。 */
@@ -278,8 +297,8 @@
           '<td>' + esc(REASON_LABEL[c.reason] || c.reason) + '</td>' +
           '<td><span class="ac-score ' + scoreClass(c.score) + '">' + T('autoCut.score', { score: c.score }) + '</span></td>' +
           '<td></td>';
-        const w = listenWindow(c.time);
-        tr.children[4].appendChild(listenBtn(w.start, w.end, T('autoCut.listenCut', { span: w.span })));
+        const w = listenWindow(c.time, getGrid && getGrid(), plan.searchEnd);
+        tr.children[4].appendChild(listenBtn(w.start, w.end, T('autoCut.listenCut', { span: fmtTime(w.start) + ' – ' + fmtTime(w.end) })));
         body.appendChild(tr);
       }
     }
@@ -296,7 +315,7 @@
       tr.innerHTML =
         '<td>' + (i + 1) + '</td>' +
         '<td>' + fmtTime(s.startTime) + ' – ' + fmtTime(s.endTime) + '</td>' +
-        '<td>' + lenDesc(s.endTime - s.startTime) + '</td>' +
+        '<td>' + lenDesc(s.startTime, s.endTime) + '</td>' +
         '<td></td>';
       tr.children[3].appendChild(listenBtn(s.startTime, s.endTime, LISTEN_SEG_TITLE));
       segBody.appendChild(tr);
@@ -309,7 +328,7 @@
         sub.innerHTML =
           '<td></td>' +
           '<td class="ac-cand-label">→ ' + fmtTime(c.time) + (ch ? '（' + esc(ch) + '）' : '') + '</td>' +
-          '<td>' + lenDesc(c.time - s.startTime) + '</td>' +
+          '<td>' + lenDesc(s.startTime, c.time) + '</td>' +
           '<td></td>';
         const ops = sub.children[3];
         ops.appendChild(listenBtn(s.startTime, c.time, LISTEN_SEG_TITLE));
@@ -363,5 +382,5 @@
     onCancel = null;
   }
 
-  return { open, close };
+  return { open, close, listenWindow, musicalLength };
 });

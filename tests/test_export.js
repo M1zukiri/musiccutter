@@ -4,6 +4,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const E = require('../src/export.js');
+const R = require('./fixtures/render_mix_reference.js'); // 改动前 renderMix 的冻结副本
 
 test('applyFades: 淡入淡出端点归零', () => {
   const seg = new Float32Array([1, 1, 1, 1]);
@@ -81,6 +82,193 @@ test('renderMix: 既有合法区间输出与旧 subarray 语义一致（回归�
   assert.equal(out.length, 4);
   // fadeIn 2 样本：out[0]=seg[0]*0/2=0、out[1]=seg[1]*1/2=1.5；fadeOut 2：out[3]=0、out[2]=seg[2]*1/2=2
   assert.deepEqual(Array.from(out), [0, 1.5, 2, 0]);
+});
+
+/* ---------- 阶段 2：renderMix 线性化与冻结参考实现逐样本等价 ---------- */
+
+/** 固定 seed 的确定性伪随机（mulberry32）。 */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** 样本值显示：-0 与 +0 必须可区分（Object.is 判定）。 */
+function fmtSample(v) {
+  return Object.is(v, -0) ? '-0' : String(v);
+}
+
+function assertSameMix(actual, expected, label) {
+  assert.equal(actual.length, expected.length, label + '：输出长度不一致');
+  for (let i = 0; i < actual.length; i++) {
+    if (!Object.is(actual[i], expected[i])) {
+      assert.fail(
+        label + '：第 ' + i + ' 个样本不一致，候选 ' + fmtSample(actual[i]) +
+        '，参考 ' + fmtSample(expected[i])
+      );
+    }
+  }
+}
+
+const MIX_COUNTS = [0, 1, 2, 3, 5, 10, 50];
+const MIX_PCM_LENS = [0, 1, 3, 41, 700, 2400];
+const MIX_CROSSFADES = [0, 1, 2, 1440 /* 30 ms @ 48000 */, 999999 /* 远超最短段 */];
+
+function makeMixCase(rand, index) {
+  const n = MIX_COUNTS[index % MIX_COUNTS.length];
+  const pcmLen = MIX_PCM_LENS[Math.floor(rand() * MIX_PCM_LENS.length)];
+  const pcm = new Float32Array(pcmLen);
+  for (let i = 0; i < pcmLen; i++) {
+    const r = rand();
+    if (r < 0.12) pcm[i] = -0;               // 带符号零：Object.is 下与 +0 不同
+    else if (r < 0.2) pcm[i] = r < 0.16 ? 1 : -1;
+    else pcm[i] = rand() * 2 - 1;
+  }
+  const parts = [];
+  let cursor = Math.floor(rand() * 200) - 100; // 起点可负
+  for (let k = 0; k < n; k++) {
+    const kind = rand();
+    let len;
+    if (kind < 0.08) len = 0;                                       // 零长
+    else if (kind < 0.16) len = -Math.floor(rand() * 50) - 1;        // 反向
+    else len = Math.floor(rand() * 5001);                            // 0..5000
+    const start = kind < 0.3 ? cursor + Math.floor(rand() * 400) - 200 : cursor;
+    const fadePick = () => [0, 1, Math.floor(len / 2), len * 2 + 3][Math.floor(rand() * 4)];
+    parts.push({
+      start,
+      end: start + len,
+      fadeIn: fadePick(),
+      fadeOut: fadePick(),
+      silent: rand() < 0.2,
+    });
+    cursor = start + len + Math.floor(rand() * 100);
+  }
+  const crossfadeSamples = MIX_CROSSFADES[Math.floor(rand() * MIX_CROSSFADES.length)];
+  return { pcm, parts, crossfadeSamples };
+}
+
+test('renderMix: 300 组固定 seed 随机组合与参考实现逐样本一致（含 ±0）', () => {
+  const rand = mulberry32(20261128);
+  for (let c = 0; c < 300; c++) {
+    const { pcm, parts, crossfadeSamples } = makeMixCase(rand, c);
+    const expected = R.renderMix(pcm, parts, crossfadeSamples);
+    const actual = E.renderMix(pcm, parts, crossfadeSamples);
+    assertSameMix(actual, expected, 'case#' + c + ' 段数=' + parts.length + ' 交叉=' + crossfadeSamples);
+  }
+});
+
+test('renderMix: 显式边界与参考实现一致', () => {
+  const pcm = Float32Array.from([0.5, -0.25, 0.75, -0, 1, -1, 0.125, 0.375]);
+  const cases = [
+    { label: '空 parts', pcm, parts: [], cf: 0 },
+    { label: '单段', pcm, parts: [{ start: 0, end: 8 }], cf: 0 },
+    { label: '单段带淡化', pcm, parts: [{ start: 2, end: 7, fadeIn: 3, fadeOut: 4 }], cf: 3 },
+    { label: '零长段被跳过', pcm, parts: [{ start: 2, end: 2 }, { start: 5, end: 5 }, { start: 0, end: 3 }], cf: 1 },
+    { label: '反向段被跳过', pcm, parts: [{ start: 6, end: 2 }, { start: 0, end: 2 }], cf: 1 },
+    { label: '全 silent', pcm, parts: [{ start: 0, end: 3, silent: true }, { start: 0, end: 5, silent: true }], cf: 1 },
+    { label: '交叉淡化 = 两段较短者', pcm, parts: [{ start: 0, end: 3 }, { start: 3, end: 8 }], cf: 3 },
+    { label: '交叉淡化 > 两段较短者', pcm, parts: [{ start: 0, end: 3 }, { start: 3, end: 8 }], cf: 1000 },
+    { label: 'start < 0', pcm, parts: [{ start: -4, end: 5 }, { start: 2, end: 6 }], cf: 2 },
+    { label: 'end > pcm.length', pcm, parts: [{ start: 4, end: 16 }, { start: 0, end: 2 }], cf: 2 },
+    { label: '完全越界', pcm, parts: [{ start: 100, end: 110 }, { start: 0, end: 2 }], cf: 1 },
+    { label: 'pcm 为空', pcm: new Float32Array(0), parts: [{ start: 0, end: 5 }, { start: -2, end: 2 }], cf: 1 },
+    { label: 'fadeIn+fadeOut > 段长', pcm, parts: [{ start: 0, end: 4, fadeIn: 9, fadeOut: 9 }, { start: 4, end: 8, fadeIn: 6, fadeOut: 6 }], cf: 2 },
+    { label: '重复段', pcm, parts: [{ start: 1, end: 5 }, { start: 1, end: 5 }, { start: 1, end: 5 }], cf: 2 },
+    { label: '连续短段叠加', pcm, parts: Array.from({ length: 20 }, (_, i) => ({ start: i % 5, end: i % 5 + 3 })), cf: 5 },
+    { label: '长短段交替', pcm, parts: [{ start: 0, end: 1 }, { start: 0, end: 8 }, { start: 3, end: 4 }, { start: 0, end: 8 }], cf: 2 },
+    { label: '全 -0 采样', pcm: Float32Array.from([-0, -0, -0, -0]), parts: [{ start: 0, end: 4, fadeIn: 2, fadeOut: 2 }], cf: 1 },
+    { label: '非整数段长向下取整', pcm, parts: [{ start: 0, end: 3.7 }, { start: 1.2, end: 6.9 }], cf: 2 },
+    { label: 'NaN 段长按 0 处理', pcm, parts: [{ start: 0, end: 5 }, { start: NaN, end: NaN }], cf: 4 },
+  ];
+  for (const c of cases) {
+    const expected = R.renderMix(c.pcm, c.parts, c.cf);
+    const actual = E.renderMix(c.pcm, c.parts, c.cf);
+    assertSameMix(actual, expected, c.label);
+  }
+});
+
+test('renderMix: 空 parts 每次返回新的空数组', () => {
+  const pcm = new Float32Array(8);
+  const a = E.renderMix(pcm, [], 0);
+  const b = E.renderMix(pcm, [], 0);
+  assert.equal(a.length, 0);
+  assert.equal(b.length, 0);
+  assert.notEqual(a, b);
+});
+
+test('renderMix: 不修改输入 pcm 与 parts', () => {
+  const pcm = Float32Array.from([0.5, -0.25, 0.75, -0, 1, -1, 0.125, 0.375]);
+  const snapshot = pcm.slice();
+  const parts = [
+    { start: -2, end: 4, fadeIn: 2, fadeOut: 1 },
+    { start: 1, end: 9, silent: true },
+    { start: 6, end: 3 },
+  ];
+  const partsJson = JSON.stringify(parts);
+  E.renderMix(pcm, parts, 2);
+  assertSameMix(pcm, snapshot, 'pcm 被原地改写');
+  assert.equal(JSON.stringify(parts), partsJson, 'parts 被改写');
+});
+
+test('renderMix: 输出长度 = Σ段长 − Σ有效交叉长度', () => {
+  const pcm = new Float32Array(64).fill(0.25);
+  const parts = [
+    { start: 0, end: 10 },
+    { start: 0, end: 6 },
+    { start: 0, end: 20, silent: true },
+    { start: 0, end: 4 },
+  ];
+  // fl: 0 / min(7,10,6)=6 / min(7,10,20)=7 / min(7,23,4)=4
+  const out = E.renderMix(pcm, parts, 7);
+  assert.equal(out.length, 10 + 6 + 20 + 4 - (6 + 7 + 4));
+});
+
+test('renderMix: 段级 joinSamples 覆盖全局交叉，0 为硬切', () => {
+  const pcm = new Float32Array(64).fill(0.25);
+  const parts = [
+    { start: 0, end: 200, joinSamples: 999 },
+    { start: 100, end: 300, joinSamples: 50 },
+    { start: 0, end: 40, silent: true, joinSamples: 0 },
+  ];
+  const layout = E.layoutMix(parts, 120);
+  assert.deepEqual(layout.spans.map((s) => s.overlap), [0, 50, 0]);
+  assert.equal(layout.totalSamples, 200 + 200 - 50 + 40);
+  const out = E.renderMix(pcm, parts, 120);
+  assert.equal(out.length, layout.totalSamples);
+});
+
+test('renderMix: 片段增益在写入成片前生效，0 dB 与旧路径逐位一致', () => {
+  const pcm = new Float32Array(256);
+  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.sin(i / 9) * 0.2;
+  const plain = [{ start: 0, end: 200, fadeIn: 4, fadeOut: 4 }];
+  const bypass = E.renderMix(pcm, plain, 0, 22050);
+  const legacy = E.renderMix(pcm, plain, 0);
+  assert.deepEqual(bypass, legacy);
+
+  const gained = E.renderMix(pcm, [{ start: 0, end: 200, gainDb: 6 }], 0, 22050);
+  const ratio = gained[100] / pcm[100];
+  assert.ok(Math.abs(ratio - Math.pow(10, 6 / 20)) < 1e-4, `增益比 ${ratio}`);
+});
+
+test('renderMix: 低架 EQ 衰减直流，高架 EQ 提升高频', () => {
+  const sr = 22050;
+  const dc = new Float32Array(512).fill(0.5);
+  const low = E.renderMix(dc, [{ start: 0, end: 512, lowDb: -6 }], 0, sr);
+  assert.ok(Math.abs(low[400] - 0.25) < 5e-3, `低架未按 -6 dB 衰减直流：${low[400]}`);
+  const flat = E.renderMix(dc, [{ start: 0, end: 512, highDb: 6 }], 0, sr);
+  assert.ok(Math.abs(flat[400] - 0.5) < 1e-3, `高架不应改动直流：${flat[400]}`);
+
+  const alt = new Float32Array(512);
+  for (let i = 0; i < alt.length; i++) alt[i] = (i % 2 ? -1 : 1) * 0.25;
+  const high = E.renderMix(alt, [{ start: 0, end: 512, highDb: 6 }], 0, sr);
+  let e0 = 0, e1 = 0;
+  for (let i = 64; i < 512; i++) { e0 += alt[i] * alt[i]; e1 += high[i] * high[i]; }
+  assert.ok(e1 > e0 * 2, `高频能量未提升：${e0} → ${e1}`);
 });
 
 test('encodeWav: RIFF 头与数据往返', () => {
@@ -252,4 +440,46 @@ test('applyEdgeFades: 时长为 0 返回原引用；超长淡入淡出各限半�
   assert.ok(Math.abs(out[50] - 0.98) < 1e-6, '两端各占半段，中缝相接');
   assert.ok(Math.abs(out[50 + 49]) < 1e-6, '末样本归零');
   assert.equal(out[0], 0);
+});
+
+test('encodeWav: 立体声头字段与逐帧交错', () => {
+  const L = new Float32Array([0.5, 0.25, -0.5]);
+  const R = new Float32Array([-0.5, 0, 0.5]);
+  const buf = E.encodeWav([L, R], 8000, 16);
+  const view = new DataView(buf);
+  assert.equal(view.getUint16(22, true), 2, '声道数 = 2');
+  assert.equal(view.getUint32(28, true), 8000 * 4, '字节率 = sr × 4');
+  assert.equal(view.getUint16(32, true), 4, '块对齐 = 4');
+  assert.equal(view.getUint32(40, true), 3 * 4, '数据长度 = 帧数 × 4');
+  // 交错顺序 L0 R0 L1 R1 …
+  assert.equal(view.getInt16(44, true), Math.round(0.5 * 0x7fff));
+  assert.equal(view.getInt16(46, true), Math.round(-0.5 * 0x8000));
+  assert.equal(view.getInt16(48, true), Math.round(0.25 * 0x7fff));
+  assert.equal(view.getInt16(50, true), 0);
+});
+
+test('encodeWav/encodeMp3: >2 声道或各声道不等长显式拒绝', () => {
+  assert.throws(() => E.encodeWav([new Float32Array(2), new Float32Array(2), new Float32Array(2)], 8000), /仅支持单声道\/立体声/);
+  assert.throws(() => E.encodeWav([new Float32Array(2), new Float32Array(3)], 8000), /长度不一致/);
+  const loud = new Float32Array(2048).fill(0.25);
+  assert.throws(() => E.encodeMp3([loud, loud, loud], 44100), /仅支持单声道\/立体声/);
+  assert.throws(() => E.encodeMp3([loud, new Float32Array(2047).fill(0.25)], 44100), /长度不一致/);
+});
+
+test('encodeMp3: 立体声输入输出非单声道帧', () => {
+  const n = 8192;
+  const L = new Float32Array(n);
+  const R = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    L[i] = Math.sin((2 * Math.PI * 440 * i) / 44100) * 0.5;
+    R[i] = Math.sin((2 * Math.PI * 660 * i) / 44100) * 0.5;
+  }
+  const buf = E.encodeMp3([L, R], 44100, 192);
+  const view = new DataView(buf);
+  assert.equal(buf.byteLength > 0, true);
+  // 首帧同步 0xFFEx
+  assert.equal(view.getUint8(0), 0xff);
+  assert.equal(view.getUint8(1) & 0xe0, 0xe0);
+  // 声道模式（字节 3 高 2 位）：3 = mono，立体声必须不是 3
+  assert.notEqual((view.getUint8(3) >> 6) & 3, 3);
 });

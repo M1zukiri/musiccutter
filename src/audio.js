@@ -17,6 +17,49 @@
 
   const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'webm'];
   const VIDEO_EXTS = ['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'ogv'];
+  const MAX_CHANNELS = 2; // 单声道/立体声；更多声道必须报错，禁止静默降混
+
+  /** 不支持的多声道格式显式失败（错误 code 供装配层判定是否可降级）。 */
+  function unsupportedChannels(count, label) {
+    const err = new Error((label || '音频') + '含 ' + count + ' 个声道（仅支持单声道/立体声，未做降混）');
+    err.code = 'unsupportedChannels';
+    return err;
+  }
+
+  /** 从 AudioBuffer 取出各声道（保持引用，不复制）；>2 声道直接报错。 */
+  function channelsOf(buffer) {
+    const n = buffer ? buffer.numberOfChannels | 0 : 0;
+    if (n < 1) throw new Error('音频没有可用声道');
+    if (n > MAX_CHANNELS) throw unsupportedChannels(n, '音频');
+    const out = [];
+    for (let c = 0; c < n; c++) out.push(buffer.getChannelData(c));
+    return out;
+  }
+
+  /**
+   * 平面布局 chunk（data = planar[ch * frames + i]）汇总为逐声道数组。
+   * 与 mixPlanarChunks 不同：保留每个声道，不做等权混合。
+   */
+  function planarChunksToChannels(chunks) {
+    if (!chunks || !chunks.length) throw new Error('音轨没有可用解码数据');
+    const count = chunks[0].channels | 0;
+    if (count < 1) throw new Error('音轨没有可用声道');
+    if (count > MAX_CHANNELS) throw unsupportedChannels(count, '音轨');
+    let total = 0;
+    for (const c of chunks) {
+      if ((c.channels | 0) !== count) throw new Error('音轨解码块声道数不一致');
+      total += c.data.length / count;
+    }
+    const out = [];
+    for (let ch = 0; ch < count; ch++) out.push(new Float32Array(total));
+    let off = 0;
+    for (const c of chunks) {
+      const frames = c.data.length / count;
+      for (let ch = 0; ch < count; ch++) out[ch].set(c.data.subarray(ch * frames, (ch + 1) * frames), off);
+      off += frames;
+    }
+    return out;
+  }
 
   function extOf(name) {
     const m = /\.([a-z0-9]+)$/i.exec(name || '');
@@ -44,7 +87,8 @@
    * 备用方案：captureStream 实时采集。
    * @param {File} file
    * @param {(p:number)=>void} [onProgress]
-   * @returns {Promise<{pcm:Float32Array, rawMono:Float32Array, sampleRate:number, duration:number}>}
+   * @returns {Promise<{pcm:Float32Array, rawMono:Float32Array, channels:Float32Array[],
+   *                    sampleRate:number, duration:number}>}
    */
   async function decodeVideoAudioTrack(file, onProgress) {
     if (typeof window.AudioDecoder !== 'function' || (!window.MP4Box && !window.mp4box)) {
@@ -120,7 +164,8 @@
     }
     await decoder.flush();
     if (decoderError) throw decoderError;
-    // 3. 汇总为 mono：data 为平面布局 planar[ch * frames + i]，按平面索引混合
+    // 3. 汇总：保留逐声道数据（导出/混音用），另等权混合一份 mono 供分析
+    const channels = planarChunksToChannels(pcmChunks);
     const mono = mixPlanarChunks(pcmChunks);
     const rate = pcmChunks.length ? pcmChunks[0].rate : audio.sampleRate;
     if (onProgress) onProgress(0.85);
@@ -128,6 +173,7 @@
     return {
       pcm: analysis.resample(mono, rate, analysis.DEFAULT_ANALYSIS_SR),
       rawMono: mono,
+      channels: channels,
       sampleRate: rate,
       duration,
     };
@@ -342,10 +388,11 @@
 
   /**
    * 解码音频文件。
-   * 返回：pcm（降采样分析用）、rawMono（原始采样率，导出用）、audioBuffer（试听用）。
+   * 返回：pcm（降采样分析用）、rawMono（原始采样率 mono）、channels（保留源声道）、
+   * audioBuffer（试听用）。多声道源（>2）显式报错，不做静默降混。
    * @param {File} file
-   * @returns {Promise<{pcm:Float32Array, rawMono:Float32Array, audioBuffer:AudioBuffer,
-   *                    sampleRate:number, duration:number}>}
+   * @returns {Promise<{pcm:Float32Array, rawMono:Float32Array, channels:Float32Array[],
+   *                    audioBuffer:AudioBuffer, sampleRate:number, duration:number}>}
    */
   async function decodeAudioFile(file) {
     const ctx = getAudioContext();
@@ -365,15 +412,13 @@
     } else {
       audioBuffer = await ctx.decodeAudioData(buf);
     }
-    const channels = [];
-    for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
-      channels.push(audioBuffer.getChannelData(c));
-    }
+    const channels = channelsOf(audioBuffer);
     const mono = analysis.toMono(channels);
     const sampleRate = audioBuffer.sampleRate;
     return {
       pcm: analysis.resample(mono, sampleRate, analysis.DEFAULT_ANALYSIS_SR),
       rawMono: mono,
+      channels: channels,
       audioBuffer,
       sampleRate,
       duration: audioBuffer.duration,
@@ -386,21 +431,54 @@
    * @param {HTMLVideoElement} video
    * @param {(progress:number)=>void} [onProgress] 0..1
    * @param {number} [playbackRate=4]
-   * @returns {Promise<{pcm:Float32Array, sampleRate:number, duration:number}>}
+   * @returns {Promise<{pcm:Float32Array, rawMono:Float32Array, channels:Float32Array[],
+   *                    sampleRate:number, duration:number, downmixed:boolean}>}
    */
+  // 同一个 video 元素只能绑定一次 MediaElementSource；采集图跨次复用，
+  // 图上的零增益节点保证取消静音后也不会外放。
+  const captureGraphs = new WeakMap();
+
+  function ensureCaptureGraph(video) {
+    const cached = captureGraphs.get(video);
+    if (cached && cached.ctx.state !== 'closed') return cached;
+    const ctx = getAudioContext();
+    if (!ctx) throw new Error('当前浏览器不支持 Web Audio API');
+    const source = ctx.createMediaElementSource(video);
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    const dest = ctx.createMediaStreamDestination();
+    source.connect(dest);
+    source.connect(mute);
+    mute.connect(ctx.destination);
+    const graph = { ctx: ctx, source: source, mute: mute, dest: dest };
+    captureGraphs.set(video, graph);
+    return graph;
+  }
+
   function captureVideoPcm(video, onProgress, playbackRate = 8) {
     return new Promise((resolve, reject) => {
       if (!video.captureStream) {
         reject(new Error('当前浏览器不支持 video.captureStream，无法分析视频音轨'));
         return;
       }
-      const ctx = getAudioContext();
-      if (!ctx) {
-        reject(new Error('当前浏览器不支持 Web Audio API'));
+      let graph;
+      try {
+        graph = ensureCaptureGraph(video);
+      } catch (e) {
+        reject(e);
         return;
       }
-      const stream = video.captureStream();
-      const src = ctx.createMediaStreamSource(stream);
+      // captureStream 只用来确认音轨存在；无音轨必须显式失败，
+      // 不能把 MediaStreamDestination 的静音轨道当成采集成功。
+      const probe = video.captureStream();
+      const hasAudio = probe.getAudioTracks().length > 0;
+      probe.getTracks().forEach((t) => t.stop());
+      if (!hasAudio) {
+        reject(new Error('视频没有音轨，无法分析音频'));
+        return;
+      }
+      const ctx = graph.ctx;
+      const src = ctx.createMediaStreamSource(graph.dest.stream);
       const proc = ctx.createScriptProcessor(4096, 1, 1);
       const chunks = [];
       let sampleRate = ctx.sampleRate;
@@ -410,6 +488,10 @@
         sampleRate = e.inputBuffer.sampleRate || sampleRate;
         chunks.push(Float32Array.from(input));
       };
+
+      proc.onaudioprocess = onAudio;
+      src.connect(proc);
+      proc.connect(graph.mute);
 
       const onEnded = () => {
         clearTimeout(guardTimer);
@@ -445,23 +527,29 @@
         }
       }, guardMs);
 
+      // 先用 muted 启动以满足自动播放策略，playing 后取消静音让音轨进入
+      // MediaElementSource；输出经零增益节点，用户不会听到原音。
+      const onPlaying = () => {
+        video.muted = false;
+      };
+
       let cleanup = () => {
         proc.onaudioprocess = null;
         video.removeEventListener('ended', onEnded);
         video.removeEventListener('error', onError);
+        video.removeEventListener('playing', onPlaying);
+        video.muted = true;
         src.disconnect();
         proc.disconnect();
-        stream.getTracks().forEach((t) => t.stop());
-        if (ctx.state === 'running') {
-          ctx.close().catch(() => {});
-        }
+        ctx.suspend().catch(() => {});
       };
 
       video.muted = true;
       video.playbackRate = playbackRate;
       video.addEventListener('ended', onEnded);
       video.addEventListener('error', onError);
-      video.play().catch((e) => {
+      video.addEventListener('playing', onPlaying);
+      ctx.resume().then(() => video.play()).catch((e) => {
         cleanup();
         reject(new Error('视频播放失败（可能需用户交互后重试）：' + e.message));
       });
@@ -507,9 +595,11 @@
     return {
       pcm: analysis.resample(mono, sampleRate, analysis.DEFAULT_ANALYSIS_SR),
       rawMono: mono,
+      channels: [mono],
       sampleRate,
       duration: duration || mono.length / sampleRate,
+      downmixed: true, // captureStream 采集只有单声道：装配层必须向用户显示这一降级
     };
   }
-  return { classifyFile, decodeAudioFile, decodeVideoAudioTrack, captureVideoPcm, getAudioContext, extOf, mixPlanarChunks, interleavedToPlanar, readWavSampleRate, readMp3SampleRate };
+  return { classifyFile, decodeAudioFile, decodeVideoAudioTrack, captureVideoPcm, getAudioContext, extOf, mixPlanarChunks, planarChunksToChannels, channelsOf, interleavedToPlanar, readWavSampleRate, readMp3SampleRate };
 });
