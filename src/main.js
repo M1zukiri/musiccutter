@@ -509,6 +509,12 @@
   function editFadeCurve(field, item, curve) {
     if (!MC.fadeCurveModal || !item) return;
     const isIn = field === 'fadeInMs';
+    // 时长为 0 时曲线没有可作用的区间，先让用户设时长。
+    const spanMs = isIn ? item.fadeInMs : item.fadeOutMs;
+    if (!(Number(spanMs) > 0)) {
+      status(T(isIn ? 'mix.curveNeedFadeIn' : 'mix.curveNeedFadeOut'), 'warn');
+      return;
+    }
     MC.fadeCurveModal.open({
       title: isIn ? T('fadeCurve.titleIn') : T('fadeCurve.titleOut'),
       curve: curve || null,

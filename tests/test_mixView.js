@@ -484,6 +484,20 @@ test('静默段：标记静默、禁用淡入淡出输入', () => {
   assert.strictEqual(inputOf(doc, 'fadeInMs').disabled, true);
 });
 
+test('曲线按钮：时长为 0 时禁用并提示先设时长', () => {
+  const { view, doc } = makeView();
+  const curves = () => doc.querySelectorAll('.mv-curve');
+  assert.strictEqual(curves().length, 2);
+  // 段 a：淡入 120 / 淡出 60，两个区间都可用。
+  assert.strictEqual(curves()[0].disabled, false);
+  assert.strictEqual(curves()[1].disabled, false);
+  view.setSelected('b');
+  // 段 b：淡入 500 可用，淡出为 0 → 禁用并提示。
+  assert.strictEqual(curves()[0].disabled, false);
+  assert.strictEqual(curves()[1].disabled, true);
+  assert.strictEqual(curves()[1].title, 'mix.curveNeedFadeOut');
+});
+
 test('destroy：移除根节点，后续 setSelected 不再渲染', () => {
   const { view, mount, doc } = makeView();
   assert.strictEqual(mount.childNodes.length, 1);

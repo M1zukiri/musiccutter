@@ -1024,9 +1024,12 @@ const MIN_SEG_PX = 6;
         }
         if (ref.curveBtn) {
           const custom = field === 'fadeInMs' ? !!item.fadeInCurve : !!item.fadeOutCurve;
+          // 时长为 0 时曲线没有可作用的区间：按钮置灰，提示先设时长。
+          const noSpan = !(Number(value) > 0);
+          const needSpanTxt = field === 'fadeInMs' ? T('mix.curveNeedFadeIn') : T('mix.curveNeedFadeOut');
           ref.curveBtn.classList.toggle('is-custom', custom);
-          ref.curveBtn.title = custom ? T('mix.curveCustom') : T('mix.curveLinear');
-          ref.curveBtn.disabled = disabled;
+          ref.curveBtn.title = noSpan ? needSpanTxt : (custom ? T('mix.curveCustom') : T('mix.curveLinear'));
+          ref.curveBtn.disabled = disabled || noSpan;
         }
         if (field === 'joinInMs') {
           if (ref.noJoin) ref.noJoin.hidden = !absent;
