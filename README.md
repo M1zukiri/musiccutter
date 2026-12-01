@@ -20,12 +20,14 @@ BPM = 120 → 四分音符 = 0.5 秒 → 4/4 每小节 2 秒，6/8 每小节 1.5
 - **坐标输入**：卡片起终点与手动添加用统一切换组件（小节/格 ↔ 时间），非法输入标红禁播
 - **多段拼接**：等功率余弦交叉淡化（默认 30ms，可调）；**拼接进度条**——总时长、seam 金黄竖线标记、点击/拖动即定位试听、已播放青色渐变；播放线按段映射回原曲位置
 - **试听**：播放/暂停/停止（断点保留）、拼接序列先拼成连续音频再一次性播放（消除段间间隔）
+- **音轨与分轨**：主文件之外可导入同一曲目的分轨（如人声/伴奏），音轨面板逐轨控制增益（-60～+24 dB）、静音、独听与移除；导入时校验采样率、帧数与声道数（仅单声道/立体声，不做静默降混），**分轨只保留在本次会话**
+- **成片检查器**：序列下方成片尺 + 选中段的检查器——逐段设定增益、低频/高频 EQ、淡入淡出与接缝时长（可跟随全局交叉淡化），并显示源小节地址与成片位置的换算；接缝可试听，极短片段可点编号选中
 - **导出**：WAV / MP3 / MP4/MOV 视频（WebCodecs 合成，关键帧边界 flush 零丢帧，可关闭音轨导出纯视频）/ Majdata（bg.mp4 + track.mp3，可勾选「补充空小节」在开头补一小节静音）三 Tab 导出；**首尾淡入淡出**、**LUFS 响度归一化**（-14/-16/-23，BS.1770）与峰值归一化二选一、**分段批量导出**（按序列卡片逐段编码为 ZIP，文件名带序号）、**导出参数记忆**（每个 Tab 记住上次设置）、**节拍数据导出**（CSV 含拍号和分辨率；JSON v2 独立列出拍点 beats 和格边界 cellEdges）
 - **节拍器**：控制栏「🎵 节拍器」开关（开启时按钮变色）+ ⚙ 设置（音符单位 2/4/8/16 分音符，默认按拍号；音量 0-200% 与 3 种音色），播放时跟随小节线打点（重音在小节首拍，段变奏自动跟随），拼接序列播放时可选择是否跟随（默认开，设置内关闭）；全独立声源、不写入音频与导出；无网格时提示先设置节拍
 - **六套配色主题**：Aoi Aurora（默认）/ Meltyland's Nightmare / Kamikiri / Seigaiha（青海波·蓝绿深海）/ Kurenai（绯暮·红黄暖光）/ Monochrome（纯黑底黑白灰），高级设置即时切换并持久化；页脚新增主题快捷循环按钮；顶部品牌标随播放律动（RMS + 包络平滑）
 - **界面文案可定制**：全部按钮/提示/状态/弹窗文字集中在 `strings.json`，修改后 `python build.py` 即生效，无需改代码
 - **页脚**：渐变霓虹签名、Bilibili/GitHub 链接、README 内嵌弹窗（离线可读）、检查更新（本地版本领先时彩蛋提示）；高级设置 9 项参数（主题/检测精度/灵敏度/BPM 范围/音轨提取/采集倍速/视频跟随/渲染质量/交叉淡化）持久化 localStorage
-- **性能**：波形帧合并、批量 path 单次 stroke、拼接 seek 缓存（`getMixBuffer`）与播放段切换只切高亮——长音频拖拽/缩放/seek 流畅
+- **性能**：波形帧合并、批量 path 单次 stroke、拼接 seek 缓存（`getMixBuffer`）与播放段切换只切高亮——长音频拖拽/缩放/seek 流畅；BPM/自动剪辑分析在分析 Worker 中跑，混音/重采样/编码/ZIP 在导出 Worker 中跑，主线程只负责界面；任务带文件代次与任务编号，切文件、取消或关闭弹窗后过期结果一律丢弃
 
 ## 快速开始
 
@@ -70,8 +72,17 @@ python build.py
 │   ├── export.js       拼接渲染 + WAV/MP3 编码
 │   ├── audio.js        音频解码/视频音轨提取
 │   ├── ui.js           序列列表渲染、播放态高亮
-│   └── modal.js / exportModal.js / videoExport.js / store.js / footer.js / interact.js / unitInput.js / metaModal.js / metadata.js / settings.js
-├── tests/              Node 单元测试（analysis/export/sequence/audio/render/ui/store/footer/i18n/settings/metadata/videoExport/autoCut）
+│   ├── musicTime.js    音乐时间换算、格边界与截短小节
+│   ├── tracks.js       多轨模型与逐声道混音（增益/静音/独听）
+│   ├── trackPanel.js   音轨面板（主轨/分轨的增益/静音/独听/移除）
+│   ├── mixView.js      成片尺与选段检查器
+│   ├── player.js       播放控制器（原曲/拼接/断点/seek/节拍器调度）
+│   ├── taskService.js  分析/导出任务契约（Worker 调度、代次校验、过期丢弃）
+│   ├── clipDsp.js      片段级增益/EQ/淡化
+│   ├── bindings.js     事件绑定层
+│   └── modal.js / exportModal.js / videoExport.js / store.js / footer.js / interact.js / unitInput.js / metaModal.js / metadata.js / settings.js / analysisWorker.js / audioWorker.js
+├── tests/              Node 单元测试（analysis/export/sequence/audio/render/ui/store/footer/i18n/settings/metadata/videoExport/autoCut/tracks/mixView/player/taskService/musicTime/clipDsp）
+├── tools/              无头验收与基准脚本（check.mjs / check_browser.mjs / bench_render_mix.mjs / verify_*）
 ├── lib/                lame.min.js（MP3）、mp4box.global.js（demux）、mp4-muxer.js（合成）
 ├── examples/           测试素材（合成音频/视频）与生成脚本
 ├── docs/               设计文档

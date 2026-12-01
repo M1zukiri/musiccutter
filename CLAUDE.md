@@ -8,7 +8,7 @@ Tempokiri — 节奏感知的音频/视频剪辑工作站，以单 HTML 文件�
 - **strings.json 是全部界面文案的唯一编辑源**（v1.5.0 起）：按钮/标题/提示/状态/弹窗/帮助气泡约 200 条，改文字只改这个文件，`python build.py` 后生效，不动代码
 - 分层 key（`toolbar.openFile`、`status.playFrom` 带 `{name}` 插值）；`src/i18n.js` 提供 `T(key, params)`（缺 key 返回 key 名便于发现）
 - 静态 HTML 元素用 `data-i18n="key"`（源码保留中文原文回退，运行时 `MC.i18n.applyStatic()` 填充）；动态文案直接 `T('key')`
-- **build.py 校验**：扫描 `T('key')` 调用与 `data-i18n` 引用，与 strings.json 差集——代码引用但文档缺失 → 构建中止；文档冗余 → 警告
+- **build.py 校验**：扫描 `T('key')` 调用、`data-i18n` 引用，以及 `labelKey: 'key'` / `mapRow('key')` 这类先声明后取用的动态 key，与 strings.json 差集——代码引用但文档缺失 → 构建中止；文档冗余 → 警告
 - 技术性 Error 消息（throw new Error）与 README.md/VERSION 不在此系统内
 - ⚠️ UMD 模块引用 T 的写法：`(typeof module === 'object' && module.exports) ? require('./i18n.js').T : ((typeof MC !== 'undefined' && MC && MC.i18n) ? MC.i18n.T : (k) => k)`——**不要用 `global.MC`**（factory 无 global 形参，浏览器会 ReferenceError）
 - ⚠️ i18n.js 的 `lookup` 支持含点键（如 presets 的 `0.75`）：每步先尝试剩余路径整体匹配再逐段切分；strings.json 数字档位 key 可含点
@@ -18,6 +18,7 @@ Tempokiri — 节奏感知的音频/视频剪辑工作站，以单 HTML 文件�
 index.html           主页面（开发期引用 src/*.js）
 strings.json         界面文案唯一编辑源（改文案只改此文件）
 src/*.js             浏览器模块，UMD 挂到 window.MC（MC.analyze、MC.buildGrid …）
+src/analysisWorker.js / audioWorker.js  分析 / 导出 Worker 入口（build.py 内嵌源码；开发页 importScripts）
 dist/                build.py 打包产物（gitignore）
 tests/               Node 单元测试（node --test）
 VERSION              版本号单源（build.py 注入页脚）
@@ -28,7 +29,7 @@ VERSION              版本号单源（build.py 注入页脚）
 ```bash
 python -m http.server 8734            # 开发伺服（浏览器缓存 src/*.js 时用无痕/禁用缓存）
 python build.py                       # 打包 → dist/tempokiri-workstation.html
-node --test tests/test_*.js   # 单元测试（analysis/export/sequence/audio/render/ui/store/footer/settings/i18n/metadata/videoExport/autoCut）
+node --test tests/test_*.js   # 单元测试（analysis/export/sequence/audio/render/ui/store/footer/settings/i18n/metadata/videoExport/autoCut/tracks/mixView/player/taskService/musicTime/clipDsp）
 ```
 
 ## 关键约定
@@ -53,6 +54,7 @@ node --test tests/test_*.js   # 单元测试（analysis/export/sequence/audio/re
 
 ## 版本历史
 
+- **2.0.0**：架构重构版（2026-11-30）——① **分析 / 导出迁 Worker**：新增 `src/taskService.js` 任务契约（id/generation/kind/payload/snapshot；pending→running→done|failed|cancelled|stale；切文件、取消、关弹窗后过期结果一律丢弃；仅 Worker 基础设施不可用时按同一快照同步回退一次，默认超时 120 s）、`src/analysisWorker.js`（musicTime+analysis+autoCut）、`src/audioWorker.js`（musicTime+analysis+tracks+clipDsp+export+loudness+metadata+zip+lamejs）；`build.py` 把两段 Worker 源码内嵌为字符串常量（Blob URL，file:// 下零外部请求），开发页退回 `src/*Worker.js` 的 importScripts。② **播放抽离**：新增 `src/player.js` 播放控制器（原曲 / 拼接序列 / 断点 / 连续 seek / 自然结束 / 节拍器调度），播放私有状态只留在模块内，按钮态、状态栏、播放线、卡片高亮经 hooks 交回装配层。③ **多轨**：新增 `src/tracks.js`（单/立体声模型，轨道增益 -60～+24 dB、静音 / 独听、逐声道混音；分轨校验采样率 / 帧数 / 声道数，拒绝 >2 声道且不降混）、`src/trackPanel.js`（音轨面板 DOM）+ `#stemInput` 导入分轨，**分轨仅本次会话**不落盘；预览与导出同走 `renderChannels`，避免「听得好、导出不对」。④ **成片检查器**：新增 `src/mixView.js`（成片尺 + 每段 gain/low/high/fadeIn/fadeOut/joinMs 检查器、源小节与成片位置换算、接缝试听、把手键盘步进、aria），`#mixEditor` 挂在序列面板刻度壳后；段级字段不进 `part`，只影响混音与导出参数。⑤ **音乐时间**：新增 `src/musicTime.js`（格边界、截短小节），规则固化进 `docs/music-time.md`。⑥ **其余**：`src/clipDsp.js` 片段级 DSP、`src/bindings.js` 事件绑定、`src/interact.js` 交互层、`assets/logo/` 品牌三件套经 build.py 内嵌 data URI、`docs/superpowers/specs/` 设计文档；`build.py` 文案校验改为同时识别 `labelKey:` 与 `mapRow('key')` 这类先声明后取用的动态 key（旧版误报 10 个 `mix.*` 冗余、并会漏掉真缺失），`strings.json` 清掉 `seq.unitSec`/`modal.segLenBars` 两处死 key。验证：单测 **493 项（492 pass / 1 skip）**、build 零报错（1500 KB）、文案校验零警告。**注**：本版不含 1.23.1 分支的独立修复与回归脚本（该分支未合入）。
 - **1.23.0**：批注 a5 导出扩展批次（1.22.1–1.22.5 五项全部落地）——① 节拍/网格数据导出（CSV/JSON 新 Tab，1.22.1）；② 音频 / 视频音轨 / Majdata 首尾淡入淡出（1.22.2）；③ BS.1770 LUFS 归一化（-14/-16/-23，与峰值归一化互斥，1.22.3）；④ 导出参数记忆（每 Tab 记住上次设置并按序清洗，1.22.4）；⑤ 分段/选区批量导出（最小 ZIP，音频，1.22.5）。**明确不做**：视频逐段导出（每段需重新编码整条视频轨，成本随段数线性上升）。**全量回归**：单测 **269/269**、build 零报错（1016 KB）、`verify_ui_v20` **41/41**、`verify_ui` **80 PASS / 0 FAIL / 12 REC**、`e2e_user` **95 检查 / 0 失败**、a5 无头验签 data 10/10 / fade 9/9 / lufs 6/6 / prefs 11/11 / zip 10/10。⚠️ **顺带修复**：导出弹窗新增字段后内容超出视口高度，`.modal` 补 `max-height:calc(100vh - 32px) + overflow-y:auto`（`e2e_user` 的 `trustedClick` 在真实鼠标点击前先 `scrollIntoView`，否则会点到遮罩外）——这是 1.23.0 回归里发现的真实可达性缺陷，不是测试侧假象
 - **1.22.5**：A5-5 分段/选区批量导出（ZIP）。新模块 `src/zip.js`（纯函数 `crc32` + `createZip`，store 方式无压缩——单文件交付不引第三方库，且 WAV/MP3 本身已是压缩/无损格式；文件名 UTF-8 置 bit 11），产物经 Python `zipfile` 校验可正常解压。音频 Tab 新增「导出范围」（整条序列 / 逐段导出（ZIP））：逐段模式按序列卡片逐张渲染——单段 `renderMix`（无交叉淡化）→ 重采样 → 归一化 → 淡入淡出 → 编码，文件名 `{base}_NN.wav|mp3`，打包为 `{base}.zip`；段与段之间 `setTimeout(0)` 让出主线程。**范围限于音频**：视频逐段需为每段重新编码整条视频轨（WebCodecs 逐段成本随段数线性上升），本版不做、UI 不提供入口。`exportPrefs` 增加 `range`。测试：`tests/test_zip.js` 4 例（CRC 标准值 / 单文件结构 / 多文件 UTF-8 名与中央目录偏移 / 空 ZIP），全量 **269/269**；`tools/verify_a5_zip.mjs` 无头 **10/10**（范围下拉、ZIP 2 条目、命名、RIFF 头、体积、状态栏、零 JS 异常）。build 零报错（1016 KB）
 - **1.22.4**：A5-4 导出参数记忆。新增 `src/exportPrefs.js`（纯函数 `sanitizeExportPrefs`：未知键丢弃、数值夹取、枚举回落——读取前统一清洗，避免旧版本或手改 localStorage 灌入非法值）。`exportModal.js` 新增 `snapshotPrefs()`（当前控件 → 参数对象，**不含文件名字段**，名字每次按源文件重新生成）与 `applyPrefs()`（参数对象 → 控件，码率走双轨回填）；每次点「导出」写入全局设置 `exportPrefs`，下次打开在默认值之后覆盖（交叉淡化等仍回落到全局默认）。测试：新增 `tests/test_exportPrefs.js` 4 例（非对象/夹取与枚举回落/合法值保留/缺 Tab 不生成键），全量 **265/265**；`tools/verify_a5_prefs.mjs` 无头 **11/11**（MP3 导出后 exportPrefs 落盘、格式/采样率/归一化/峰值/交叉淡化/淡入淡出逐项、刷新后逐项预填、文件名不记忆、数据 Tab 格式记忆、零 JS 异常）。build 零报错（1008 KB）
