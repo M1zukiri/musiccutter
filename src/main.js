@@ -512,6 +512,7 @@
     MC.fadeCurveModal.open({
       title: isIn ? T('fadeCurve.titleIn') : T('fadeCurve.titleOut'),
       curve: curve || null,
+      direction: isIn ? 'in' : 'out',
       onSave: function (next) {
         patchMixItem(item.id, isIn ? { fadeInCurve: next } : { fadeOutCurve: next });
       },

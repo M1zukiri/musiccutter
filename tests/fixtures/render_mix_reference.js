@@ -5,16 +5,27 @@
  * 归一化副本（去掉注释与模块包装，函数体与语义等价），独立可 require，不引用
  * src/export.js，供等价性测试与基准把改动前行为锁成 ground truth。
  * 不得随候选实现修改。
+ *
+ * 例外（2.2.2 起）：`applyFades` 在没有显式曲线时改用方向默认曲线（淡入从最低
+ * 升到 0 dB、淡出从 0 dB 降到最低），本副本同步该规则，其余部分仍是冻结行为。
  */
 'use strict';
+
+const FADE_FLOOR_DB = -24;
+
+/** 默认曲线：dB 域线性插值（PCHIP 两点的等价形式）。 */
+function fadeGain(t, rising) {
+  const db = rising ? FADE_FLOOR_DB * (1 - t) : FADE_FLOOR_DB * t;
+  return Math.fround(Math.pow(10, db / 20));
+}
 
 function applyFades(seg, fadeInSamples, fadeOutSamples) {
   const out = seg.slice();
   const n = out.length;
   const fi = Math.min(fadeInSamples, n);
   const fo = Math.min(fadeOutSamples, n);
-  for (let i = 0; i < fi; i++) out[i] *= i / fi;
-  for (let i = 0; i < fo; i++) out[n - 1 - i] *= i / fo;
+  for (let i = 0; i < fi; i++) out[i] *= fadeGain(fi > 1 ? i / (fi - 1) : 0, true);
+  for (let k = 0; k < fo; k++) out[n - fo + k] *= fadeGain(fo > 1 ? k / (fo - 1) : 1, false);
   return out;
 }
 

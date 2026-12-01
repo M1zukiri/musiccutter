@@ -6,12 +6,14 @@ const assert = require('node:assert/strict');
 const E = require('../src/export.js');
 const R = require('./fixtures/render_mix_reference.js'); // 改动前 renderMix 的冻结副本
 
-test('applyFades: 淡入淡出端点归零', () => {
+test('applyFades: 无曲线时走默认曲线（−24 dB 起止）', () => {
   const seg = new Float32Array([1, 1, 1, 1]);
   const out = E.applyFades(seg, 2, 2);
-  assert.equal(out[0], 0);
-  assert.equal(out[3], 0);
-  assert.ok(out[1] > 0 && out[1] < 1);
+  const lo = Math.pow(10, -24 / 20);
+  assert.ok(Math.abs(out[0] - lo) < 1e-6, '淡入起点是最低档');
+  assert.ok(Math.abs(out[3] - lo) < 1e-6, '淡出终点是最低档');
+  assert.ok(Math.abs(out[1] - 1) < 1e-6, '淡入终点是 0 dB');
+  assert.ok(Math.abs(out[2] - 1) < 1e-6, '淡出起点是 0 dB');
   // 不修改原数据
   assert.equal(seg[0], 1);
 });
@@ -43,10 +45,10 @@ test('renderMix: 顺序拼接 + 淡入淡出', () => {
   ];
   const out = E.renderMix(pcm, parts, 0);
   assert.equal(out.length, 8);
-  assert.equal(out[0], 0); // fadeIn 端点归零
+  assert.ok(Math.abs(out[0] - Math.pow(10, -24 / 20)) < 1e-6); // fadeIn 起点是最低档
   assert.equal(out[1], 2);
   assert.equal(out[2], 3);
-  assert.equal(out[3], 0); // fadeOut 端点归零
+  assert.ok(Math.abs(out[3] - 4 * Math.pow(10, -24 / 20)) < 1e-6); // fadeOut 终点是最低档
   assert.equal(out[4], 5);
   assert.equal(out[7], 8);
 });
@@ -80,8 +82,12 @@ test('renderMix: 既有合法区间输出与旧 subarray 语义一致（回归�
   const pcm = new Float32Array([1, 2, 3, 4, 5, 6]);
   const out = E.renderMix(pcm, [{ start: 1, end: 5, fadeIn: 2, fadeOut: 2 }], 0);
   assert.equal(out.length, 4);
-  // fadeIn 2 样本：out[0]=seg[0]*0/2=0、out[1]=seg[1]*1/2=1.5；fadeOut 2：out[3]=0、out[2]=seg[2]*1/2=2
-  assert.deepEqual(Array.from(out), [0, 1.5, 2, 0]);
+  // fadeIn 2 样本：起点乘 −24 dB 增益、终点乘 1；fadeOut 2：起点乘 1、终点乘 −24 dB 增益
+  const lo = Math.pow(10, -24 / 20);
+  assert.ok(Math.abs(out[0] - 2 * lo) < 1e-6);
+  assert.equal(out[1], 3);
+  assert.equal(out[2], 4);
+  assert.ok(Math.abs(out[3] - 5 * lo) < 1e-6);
 });
 
 /* ---------- 阶段 2：renderMix 线性化与冻结参考实现逐样本等价 ---------- */

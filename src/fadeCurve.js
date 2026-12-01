@@ -3,15 +3,17 @@
  * fadeCurve.js — 淡入 / 淡出响度曲线的纯函数核心。
  *
  * 曲线是归一化时间（0 → 1，按淡入或淡出区间自身计）上的控制点列表
- * `[[t, dB], …]`，dB 取 −60 … 0，−60 视为静音。控制点之间用单调三次
+ * `[[t, dB], …]`，dB 取 −24 … 6。控制点之间用单调三次
  * Hermite（Fritsch–Carlson 限定斜率）插值，端点外取端点值——保证曲线不会
  * 在控制点之间过冲出新的峰谷，用户画成什么样就渲染成什么样。
  *
  * 契约：
  * - `normalizeCurve` 对任意输入返回 `null`（不可用）或按 t 升序、去重、夹取到
- *   [0, 1] × [−60, 0] 的至少两点副本；不修改入参。
- * - `sampleGains(points, n)` 返回长度 n 的线性增益表（Float32Array），−60 dB
- *   及以下记 0；点集不可用时返回 `null`，调用方据此回落到线性斜坡。
+ *   [0, 1] × [−24, 6] 的至少两点副本；不修改入参。
+ * - `sampleGains(points, n)` 返回长度 n 的线性增益表（Float32Array）；点集不可用
+ *   时返回 `null`，调用方据此回落到默认曲线。
+ * - `defaultCurve('in' | 'out')` 给出方向正确的默认曲线：淡入从最低升到 0 dB，
+ *   淡出从 0 dB 降到最低。
  * - 全部函数不抛异常，非法输入一律走 `null` / 端点值。
  */
 (function (global, factory) {
@@ -25,8 +27,16 @@
   'use strict';
 
   const MAX_POINTS = 32;
-  const DB_MIN = -60;
-  const DB_MAX = 0;
+  const DB_MIN = -24;
+  const DB_MAX = 6;
+  const DEFAULT_IN = [[0, DB_MIN], [1, 0]];
+  const DEFAULT_OUT = [[0, 0], [1, DB_MIN]];
+
+  /** 方向默认曲线（淡入升、淡出降）的副本。 */
+  function defaultCurve(direction) {
+    const src = direction === 'out' ? DEFAULT_OUT : DEFAULT_IN;
+    return src.map((p) => [p[0], p[1]]);
+  }
 
   function clampNumber(value, lo, hi) {
     const n = Number(value);
@@ -114,7 +124,6 @@
   }
 
   function dbToGain(db) {
-    if (db <= DB_MIN) return 0;
     return Math.pow(10, db / 20);
   }
 
@@ -145,5 +154,5 @@
     return out;
   }
 
-  return { MAX_POINTS, DB_MIN, DB_MAX, normalizeCurve, gainAt, sampleGains };
+  return { MAX_POINTS, DB_MIN, DB_MAX, DEFAULT_IN, DEFAULT_OUT, defaultCurve, normalizeCurve, gainAt, sampleGains };
 });

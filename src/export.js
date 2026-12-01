@@ -45,13 +45,20 @@
     const fi = Math.min(fadeInSamples, n);
     const fo = Math.min(fadeOutSamples, n);
     const sample = fadeCurveLib && fadeCurveLib.sampleGains ? fadeCurveLib.sampleGains : null;
-    const inTable = fi > 0 && sample ? sample(fadeInCurve, fi) : null;
+    const gainAt = fadeCurveLib && fadeCurveLib.gainAt ? fadeCurveLib.gainAt : null;
+    const defaults = fadeCurveLib && fadeCurveLib.defaultCurve ? fadeCurveLib.defaultCurve : null;
+    const inCurve = fadeInCurve || (defaults ? defaults('in') : null);
+    const outCurve = fadeOutCurve || (defaults ? defaults('out') : null);
+    const inTable = fi > 0 && sample && inCurve ? sample(inCurve, fi) : null;
     if (inTable) {
       for (let i = 0; i < fi; i++) out[i] *= inTable[i];
     } else {
       for (let i = 0; i < fi; i++) out[i] *= i / fi;
     }
-    const outTable = fo > 0 && sample ? sample(fadeOutCurve, fo) : null;
+    // 单个样本的淡出取区间终点增益：sampleGains 在 n=1 时只能均匀采样到 t=0
+    const outTable = fo > 0 && sample && outCurve
+      ? (fo === 1 && gainAt ? Float32Array.from([gainAt(outCurve, 1)]) : sample(outCurve, fo))
+      : null;
     if (outTable) {
       for (let k = 0; k < fo; k++) out[n - fo + k] *= outTable[k];
     } else {
