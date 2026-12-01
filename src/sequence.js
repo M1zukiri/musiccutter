@@ -120,6 +120,7 @@
    * @returns {object|null}
    */
   function createItem(grid, startBar, endBar, fadeInMs = 0, fadeOutMs = 0) {
+    if (Number(startBar) > Number(endBar)) return null;
     const s = barToTime(grid, startBar);
     const e = barToTime(grid, endBar);
     if (!s || !e) return null;
