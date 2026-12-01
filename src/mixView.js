@@ -66,13 +66,13 @@ const MIN_SEG_PX = 6;
     '--mv-on-accent:var(--accent-fg,#ffffff);--mv-panel:var(--panel,#f8faf5);',
     '--mv-paper:var(--wave-bg,#d2e5de);',
     'display:grid;grid-template-columns:minmax(0,1fr) 320px;',
-    'grid-template-areas:"head head" "lane insp" "jump insp";',
+    'grid-template-areas:"head head" "lane insp" "prog insp" "list insp";',
     'gap:8px 12px;padding:10px;border:1px solid var(--mv-line);',
     'border-radius:3px;background:var(--mv-panel);color:var(--mv-fg);',
     "font:13px/1.45 'Microsoft YaHei','PingFang SC',sans-serif}",
     '.mixview [hidden]{display:none!important}',
     '@media (max-width:900px){.mixview{grid-template-columns:1fr;',
-    'grid-template-areas:"head" "lane" "jump" "insp"}',
+    'grid-template-areas:"head" "lane" "prog" "list" "insp"}',
     '.mv-inspector{border-left:0;border-top:1px solid var(--mv-line)}}',
     '.mv-head{grid-area:head;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}',
     '.mv-title{margin:0;font-size:15px;letter-spacing:.02em}',
@@ -122,11 +122,10 @@ const MIN_SEG_PX = 6;
     '.mv-tick{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}',
     '.mv-tick.is-start{transform:none}',
     '.mv-tick.is-end{transform:translateX(-100%)}',
-    '.mv-jump{display:flex;flex-wrap:wrap;gap:2px;margin:0 10px}',
-    '.mv-jump-btn{min-width:20px;padding:1px 4px;border:1px solid var(--mv-line);background:transparent;',
-    'color:inherit;font:11px Consolas,monospace;cursor:pointer;border-radius:2px}',
-    '.mv-jump-btn[aria-pressed="true"]{background:var(--mv-accent);border-color:var(--mv-accent);',
-    'color:var(--mv-on-accent)}',
+    '.mv-progress{grid-area:prog;min-width:0;align-self:start}',
+    '.mv-progress[hidden]{display:none!important}',
+    '.mv-list{grid-area:list;min-width:0;display:flex;flex-direction:column;gap:6px;',
+    'align-content:start;padding:0 10px 2px}',
     '.mv-empty{grid-area:lane;padding:14px;text-align:center;color:var(--mv-mute);font-size:12px}',
     '.mv-inspector{grid-area:insp;display:flex;flex-direction:column;gap:6px;padding:8px 10px;',
     'border-left:1px solid var(--mv-line);min-width:0}',
@@ -174,7 +173,7 @@ const MIN_SEG_PX = 6;
     '.mv-preview:hover:not(:disabled){border-color:var(--mv-accent);color:var(--mv-fg)}',
     '.mv-preview:disabled{opacity:.45;cursor:default}',
     '.mv-handle:focus-visible,.mv-seg-btn:focus-visible,.mv-input:focus-visible,',
-    '.mv-preview:focus-visible,.mv-jump-btn:focus-visible,.mv-inherit:focus-visible{',
+    '.mv-preview:focus-visible,.mv-inherit:focus-visible{',
     'outline:2px solid var(--mv-accent);outline-offset:2px}',
   ].join('');
 
@@ -502,12 +501,6 @@ const MIN_SEG_PX = 6;
     const empty = el(doc, 'p', 'mv-empty', T('mix.empty'));
     empty.hidden = true;
 
-    // 极短段的鼠标命中区不可靠（宽度小于手柄/字母），另给一条编号清单保证可选。
-    const jump = el(doc, 'div', 'mv-jump');
-    jump.setAttribute('role', 'group');
-    jump.setAttribute('aria-label', T('mix.jumpLabel'));
-    jump.hidden = true;
-
     const playhead = el(doc, 'div', 'mv-playhead');
     playhead.setAttribute('aria-hidden', 'true');
     playhead.hidden = true;
@@ -676,7 +669,18 @@ const MIN_SEG_PX = 6;
 
     root.appendChild(head);
     root.appendChild(laneWrap);
-    root.appendChild(jump);
+    const progressHost = opts.progressHost && opts.progressHost.nodeType === 1 ? opts.progressHost : null;
+    if (progressHost) {
+      const prog = el(doc, 'div', 'mv-progress');
+      prog.appendChild(progressHost);
+      root.appendChild(prog);
+    }
+    const listHost = opts.listHost && opts.listHost.nodeType === 1 ? opts.listHost : null;
+    if (listHost) {
+      const list = el(doc, 'div', 'mv-list');
+      list.appendChild(listHost);
+      root.appendChild(list);
+    }
     root.appendChild(empty);
     root.appendChild(inspector);
     mount.appendChild(root);
@@ -865,8 +869,7 @@ const MIN_SEG_PX = 6;
       for (const ref of segs) {
         if (String(items[ref.index].id) !== String(focus.id)) continue;
         const target = focus.role === 'btn' ? ref.btn
-          : focus.role === 'jump' ? ref.chip
-            : focus.role === 'fade-in' ? ref.hi
+          : focus.role === 'fade-in' ? ref.hi
               : focus.role === 'fade-out' ? ref.ho
                 : focus.role === 'join-in' ? ref.hjIn
                   : ref.hjOut;
@@ -940,32 +943,12 @@ const MIN_SEG_PX = 6;
       };
     }
 
-    function rebuildJumpChips() {
-      jump.textContent = '';
-      for (let i = 0; i < items.length; i++) {
-        const chip = el(doc, 'button', 'mv-jump-btn', letterOf(i));
-        chip.type = 'button';
-        chip.setAttribute('data-mv-id', String(items[i].id));
-        chip.setAttribute('data-mv-role', 'jump');
-        chip.addEventListener('click', () => userSelect(i));
-        jump.appendChild(chip);
-        if (segs[i]) segs[i].chip = chip;
-      }
-    }
-
-    function updateJumpVisibility() {
-      const total = layout.totalSamples;
-      jump.hidden = !(items.length && total > 0 && layout.spans.some((s) => s.len / total < 0.02));
-    }
-
     function rebuildSegments() {
       const focus = captureFocus();
       lane.textContent = '';
       lane.appendChild(playhead);
       segs = items.map((_, i) => buildSegment(i));
-      rebuildJumpChips();
       updateSegments();
-      updateJumpVisibility();
       restoreFocus(focus);
     }
 
@@ -1106,7 +1089,6 @@ const MIN_SEG_PX = 6;
       if (selectedIndex < 0) selectedIndex = items.length ? 0 : -1;
       if (selectedIndex >= 0) selectedId = items[selectedIndex].id;
       if (structureSame) updateSegments(); else rebuildSegments();
-      updateJumpVisibility();
       updateSummary();
       renderAxes();
       updateInspector();

@@ -574,7 +574,7 @@ test('静默段：接缝手柄可操作，淡入淡出手柄禁用且不占 Tab 
   assert.deepStrictEqual(calls.patch, [{ id: 's', patch: { joinInMs: 35 } }]);
 });
 
-test('极短段：编号清单可见并能选中，时间轴宽度不设最小像素', () => {
+test('极短段：段按钮仍可点选，不再有单独的编号清单', () => {
   const layout = {
     totalSamples: 480000,
     spans: [
@@ -584,14 +584,11 @@ test('极短段：编号清单可见并能选中，时间轴宽度不设最小�
     ],
   };
   const { doc, calls } = makeView({ layout, items: [{ id: 'a' }, { id: 'b' }, { id: 'tiny' }] });
-  const jump = doc.querySelectorAll('.mv-jump')[0];
-  assert.strictEqual(jump.hidden, false);
-  const chips = doc.querySelectorAll('.mv-jump-btn');
-  assert.strictEqual(chips.length, 3);
-  assert.strictEqual(chips[2].getAttribute('aria-pressed'), 'false');
-  chips[2].dispatchEvent(makeEvent('click'));
+  assert.strictEqual(doc.querySelectorAll('.mv-jump').length, 0);
+  const btns = doc.querySelectorAll('.mv-seg-btn');
+  assert.strictEqual(btns.length, 3);
+  btns[2].dispatchEvent(makeEvent('click'));
   assert.deepStrictEqual(calls.select, ['tiny']);
-  assert.strictEqual(chips[2].getAttribute('aria-pressed'), 'true');
 });
 
 test('零长度手柄：fade 上限为 0 时 aria-disabled 且移出 Tab 序', () => {

@@ -476,7 +476,6 @@
     "segAria": "片段 {letter}：{name}，成片 {from} 到 {to}",
     "status": "片段 {letter} {name} · 成片 {from} — {to}",
     "inspector": "选段",
-    "jumpLabel": "极短片段，点击编号选中",
     "joinFollow": "跟随全局",
     "joinFollowAria": "接缝恢复跟随相邻段",
     "joinHint": "淡入接缝连接前一段，淡出接缝连接后一段；各自 0 ms 为硬切，首段无淡入、末段无淡出。",

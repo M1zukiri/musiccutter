@@ -469,6 +469,8 @@
         items: items,
         selectedId: mixSelectedId,
         ctx: mixGridContext(),
+        progressHost: $('seqProgress'),
+        listHost: $('seqList'),
         T: T,
         onSelect: function (id) { mixSelectedId = id; },
         onPatch: patchMixItem,
