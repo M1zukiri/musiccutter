@@ -6,8 +6,8 @@ build.py — 将 Remix 工作站打包为单 HTML 文件（dist/tempokiri-workst
 版本号注入 footer.js 占位符（__README_CONTENT__ / __VERSION__），strings.json
 文案文档注入 i18n.js 占位符（__I18N__），零外部请求。
 
-文案完整性校验：扫描合并后代码中的 T('key') 调用与 data-i18n="key" 属性，
-与 strings.json 叶子 key 做差集——代码引用但文档缺失 → 构建失败（防漏）；
+文案完整性校验：扫描合并后代码中的 T('key') 调用、data-i18n="key" 属性，
+以及 labelKey / mapRow('key') 这类先声明后取用的动态 key，与 strings.json 叶子 key 做差集——代码引用但文档缺失 → 构建失败（防漏）；
 文档存在但代码未引用 → 警告（防冗余）。
 """
 import base64
@@ -25,6 +25,10 @@ I18N_FILE = ROOT / "strings.json"
 SCRIPT_RE = re.compile(r'<script src="([^"]+)"></script>')
 T_CALL_RE = re.compile(r"""T\(\s*['"]([^'"]+)['"]""")
 DATA_I18N_RE = re.compile(r'data-i18n(?:-title)?="([^"]+)"')
+# 动态文案：key 以字面量声明、运行时再取用（`labelKey: 'mix.gain'`、`mapRow('mix.mixPos')`），
+# 直接扫描 T('key') 抓不到，按声明形式一并计入引用。
+KEY_LITERAL_RE = re.compile(r"""labelKey\s*:\s*['"]([^'"]+)['"]""")
+MAP_ROW_RE = re.compile(r"""mapRow\(\s*['"]([^'"]+)['"]\s*\)""")
 # 分析 Worker = 三个源文件拼一个脚本（与开发期 importScripts 的相对加载顺序一致）
 WORKER_PARTS = ("musicTime.js", "analysis.js", "autoCut.js", "analysisWorker.js")
 WORKER_PLACEHOLDER = "const ANALYSIS_WORKER_SOURCE = '__ANALYSIS_WORKER__';"
@@ -114,7 +118,12 @@ def collect_keys(obj: dict, prefix: str = "") -> set:
 
 def verify_i18n(html: str, doc: dict) -> None:
     """校验文案完整性：代码引用的 key 必须存在于 strings.json。"""
-    used = set(T_CALL_RE.findall(html)) | set(DATA_I18N_RE.findall(html))
+    used = (
+        set(T_CALL_RE.findall(html))
+        | set(DATA_I18N_RE.findall(html))
+        | set(KEY_LITERAL_RE.findall(html))
+        | set(MAP_ROW_RE.findall(html))
+    )
     known = collect_keys(doc)
     missing = used - known
     unused = known - used

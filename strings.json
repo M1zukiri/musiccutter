@@ -50,7 +50,6 @@
     "silentDur": "时长",
     "unitBeat": "拍",
     "unitBar": "小节",
-    "unitSec": "秒",
     "empty": "拼接序列为空",
     "silentBpmPh": "BPM（空=跟随前段）",
     "silentMeterPh": "拍号 4/4（空=跟随前段）",
@@ -240,7 +239,6 @@
     "candsHint": "其他可能 BPM（点击采用）：",
     "padBar": "自动识别后额外留空一小节",
     "padBarTitle": "勾选后识别第 1 段时把网格起点提前一个小节，音乐从第 2 小节开始；拍号未识别时按 4/4 计。",
-    "segLenBars": "小节＋格",
     "segLenSec": "时长（秒）",
     "lengthNote": "长度：非末段填写小节/格数或时间（秒）；末段自动为剩余所有。网格分辨率：每小节网格线数，识别时默认为拍号分子。"
   },
