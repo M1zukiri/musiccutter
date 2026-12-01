@@ -33,7 +33,7 @@ MAP_ROW_RE = re.compile(r"""mapRow\(\s*['"]([^'"]+)['"]\s*\)""")
 WORKER_PARTS = ("musicTime.js", "analysis.js", "autoCut.js", "analysisWorker.js")
 WORKER_PLACEHOLDER = "const ANALYSIS_WORKER_SOURCE = '__ANALYSIS_WORKER__';"
 # 导出 Worker = 音频管线依赖（顺序同 audioWorker.js 的 importScripts）+ 内嵌 lamejs
-AUDIO_WORKER_PARTS = ("musicTime.js", "analysis.js", "tracks.js", "clipDsp.js", "export.js", "loudness.js", "metadata.js", "zip.js")
+AUDIO_WORKER_PARTS = ("musicTime.js", "analysis.js", "tracks.js", "clipDsp.js", "fadeCurve.js", "export.js", "loudness.js", "metadata.js", "zip.js")
 AUDIO_LAME = ROOT / "lib" / "lame.min.js"
 AUDIO_WORKER_PLACEHOLDER = "const AUDIO_WORKER_SOURCE = '__AUDIO_WORKER__';"
 # 品牌素材（页头 / favicon / apple touch）：构建时内嵌为 data URI，单文件离线可用

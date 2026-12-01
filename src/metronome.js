@@ -148,15 +148,20 @@
     return nextInBar(start, end, tMix, bar, ci);
   }
 
-  /** 按采样布局逐段排程 [from, to)，重叠区只归进入段；原曲坐标与静音段时钟独立。 */
+  /** 按采样布局逐段排程 [from, to)，接缝块归进入段；原曲坐标与静音段时钟独立。 */
   function mixClicks(timeline, items, sampleRate, segments, from, to, noteUnit) {
     const { parts, layout } = timeline;
     const out = [];
     const byId = new Map(items.map(item => [item.id, item]));
+    // 段的可视起点 = body 起点回退接缝块（2·seamIn），段间无缝衔接
+    const visibleStart = (i) => {
+      const span = layout.spans[i];
+      return (span.at - 2 * (span.seamIn || 0)) / sampleRate;
+    };
     for (let i = 0; i < layout.spans.length; i++) {
-      const start = layout.spans[i].at / sampleRate;
+      const start = visibleStart(i);
       if (start >= to) break;
-      const end = (layout.spans[i + 1]?.at ?? layout.totalSamples) / sampleRate;
+      const end = i + 1 < layout.spans.length ? visibleStart(i + 1) : layout.totalSamples / sampleRate;
       if (end <= from || end <= start) continue;
       const part = parts[i], item = byId.get(part.id) || items[i];
       const origin = part.silent ? start : part.start / sampleRate;

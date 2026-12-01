@@ -6,6 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const mixView = require('../src/mixView.js');
+const E = require('../src/export.js');
 
 const SR = 48000;
 
@@ -165,11 +166,12 @@ function makeEvent(type, props) {
 
 function twoSegLayout() {
   return {
-    totalSamples: 478800,
+    totalSamples: 480000,
     spans: [
-      { at: 0, len: 240000, overlap: 0 },
-      { at: 238800, len: 240000, overlap: 1200 },
+      { at: 0, len: 238800, overlap: 0, seamIn: 0, seamOut: 1200 },
+      { at: 241200, len: 238800, overlap: 1200, seamIn: 1200, seamOut: 0 },
     ],
+    seams: [{ at: 238800, len: 2400, t: 1200, r: 1, prev: 0, next: 1 }],
   };
 }
 
@@ -220,7 +222,7 @@ test('normalizeLayout：样本取整、结束排他、非法输入抛错', () =>
     spans: [{ at: 0, len: 300, overlap: 0 }, { at: 299.6, len: 200, overlap: 31.2 }],
   });
   assert.strictEqual(layout.totalSamples, 500);
-  assert.deepStrictEqual(layout.spans[1], { at: 300, len: 200, overlap: 31 });
+  assert.deepStrictEqual(layout.spans[1], { at: 300, len: 200, overlap: 31, seamIn: 31, seamOut: 0 });
   assert.throws(() => mixView.normalizeLayout(null), /缺少 layout/);
   assert.throws(() => mixView.normalizeLayout({ totalSamples: 10, spans: [{ at: 11, len: 1, overlap: 0 }] }), /超出 totalSamples/);
   assert.throws(() => mixView.normalizeLayout({ totalSamples: 10, spans: [{ at: 0, len: 0, overlap: 0 }] }), /正样本数/);
@@ -303,13 +305,16 @@ test('create：渲染段、检查器与手柄，首段无接缝控件', () => {
   assert.strictEqual(segs.length, 2);
   assert.strictEqual(segs[0].querySelector('.mv-name').textContent, '引子');
   assert.strictEqual(segs[0].style.left, '0%');
-  assert.strictEqual(segs[0].style.width, '50.125%'); // 240000/478800
+  assert.strictEqual(segs[0].style.width, '49.75%'); // 238800/480000（body 不含本段离开接缝）
   assert.ok(segs[0].classList.contains('is-selected'));
   assert.strictEqual(inputOf(doc, 'gainDb').value, '0');
   assert.strictEqual(inputOf(doc, 'lowDb').max, '12');
   assert.strictEqual(inputOf(doc, 'gainDb').max, '24');
   assert.ok(inputOf(doc, 'joinMs').disabled, '首段接缝输入禁用');
-  assert.strictEqual(doc.querySelectorAll('.mv-field').length, 6);
+  assert.strictEqual(doc.querySelectorAll('.mv-field').length, 7); // 6 个数值字段 + 接缝策略
+  assert.strictEqual(doc.querySelectorAll('.mv-mode-sel').length, 1);
+  // 淡入、淡出、接缝三个时长字段都能切换毫秒 / 格 / 小节（dB 字段没有单位下拉）
+  assert.strictEqual(doc.querySelectorAll('.mv-unit-sel').length - doc.querySelectorAll('.mv-mode-sel').length, 3);
   assert.strictEqual(doc.querySelectorAll('.mv-tick').length, 3); // 起点 + 第 2 段起点 + 终点
 });
 
@@ -333,7 +338,7 @@ test('键盘手柄：光标在段上直接调淡入淡出并回传单字段 patc
   assert.strictEqual(ev.defaultPrevented, true);
   assert.deepStrictEqual(calls.patch, [{ id: 'a', patch: { fadeInMs: 130 } }]);
   assert.strictEqual(handle.getAttribute('aria-valuenow'), '130');
-  assert.strictEqual(doc.querySelectorAll('.mv-seg')[0].querySelector('.mv-fade-in').style.width, '2.6%');
+  assert.strictEqual(doc.querySelectorAll('.mv-seg')[0].querySelector('.mv-fade-in').style.width, '2.613%');
   handle.dispatchEvent(makeEvent('keydown', { key: 'End' }));
   assert.strictEqual(calls.patch[calls.patch.length - 1].patch.fadeInMs, 5000);
 });
@@ -346,10 +351,10 @@ test('指针拖动：pointermove 只更新手柄，pointerup 才回传 patch', (
   assert.strictEqual(down.defaultPrevented, true);
   handle.dispatchEvent(makeEvent('pointermove', { clientX: 120, pointerId: 1 }));
   assert.strictEqual(calls.patch.length, 0, '移动过程不落 patch');
-  // 起点 120ms + 120px × (9.975s/400px) ≈ 3112.5ms → 3113
-  assert.strictEqual(handle.getAttribute('aria-valuenow'), '3113');
+  // 起点 120ms + 120px 占段宽（49.75% × 400px）的比例 × 4.975s ≈ 3120ms
+  assert.strictEqual(handle.getAttribute('aria-valuenow'), '3120');
   handle.dispatchEvent(makeEvent('pointerup', { clientX: 120, pointerId: 1 }));
-  assert.deepStrictEqual(calls.patch, [{ id: 'a', patch: { fadeInMs: 3113 } }]);
+  assert.deepStrictEqual(calls.patch, [{ id: 'a', patch: { fadeInMs: 3120 } }]);
   assert.strictEqual(handle.classList.contains('is-dragging'), false);
 });
 
@@ -449,9 +454,9 @@ test('setSelected / setPlayhead：选中高亮与播放头位置', () => {
   assert.strictEqual(view.setSelected('zz'), false);
   const head = doc.querySelectorAll('.mv-playhead')[0];
   assert.strictEqual(head.hidden, true);
-  view.setPlayhead(239400); // total 478800 的一半
+  view.setPlayhead(239400); // 480000 样本的 49.875%
   assert.strictEqual(head.hidden, false);
-  assert.strictEqual(head.style.left, '50%');
+  assert.strictEqual(head.style.left, '49.875%');
   view.setPlayhead(null);
   assert.strictEqual(head.hidden, true);
 });
@@ -483,23 +488,18 @@ test('destroy：移除根节点，后续 setSelected 不再渲染', () => {
   assert.strictEqual(view.getSelected(), 'a', '销毁后不再改变选中');
 });
 
-test('join 上限：与 PR01 布局同源（min(at+overlap, len)），不是前段长度', () => {
-  const layout = mixView.normalizeLayout({
-    totalSamples: 13000,
-    spans: [
-      { at: 0, len: 2000, overlap: 0 },
-      { at: 2000, len: 1000, overlap: 0 },
-      { at: 3000, len: 10000, overlap: 3000 },
-    ],
-  });
+test('join 上限：接缝 t 受两侧段长 T 夹取', () => {
+  const layout = E.layoutMix([
+    { start: 0, end: 2000 },
+    { start: 0, end: 1000 },
+    { start: 0, end: 10000 },
+  ], 300);
   const items = mixView.normalizeItems([{ id: 'a' }, { id: 'b' }, { id: 'c' }], layout, SR);
-  assert.deepStrictEqual(mixView.limitsFor('joinMs', 2, layout, SR), { min: 0, max: 125 });
+  assert.deepStrictEqual(mixView.limitsFor('joinMs', 2, layout, SR), { min: 0, max: 20 }); // min(1000, 10000)/48
   const seam = mixView.seamInfo(2, items, layout, SR);
-  assert.strictEqual(seam.overlapSamples, 3000);
-  assert.strictEqual(seam.capSamples, 6000);
-  assert.strictEqual(seam.joinMs, 63);
-  assert.strictEqual(seam.joinSamples, 3024);
-  assert.ok(seam.joinSamples <= seam.capSamples, '接缝样本不超过布局上限');
+  assert.strictEqual(seam.overlapSamples, 300);
+  assert.strictEqual(seam.blockSamples, 600);
+  assert.ok(seam.joinSamples <= seam.capSamples, '接缝样本不超过布局可视宽');
 });
 
 test('显式恢复继承：跟随全局按钮回传 joinMs:null 并重新显示 overlap', () => {
@@ -523,13 +523,13 @@ test('Esc 取消拖动：document 级监听，不提交并把 ARIA 与绘制还�
   const handle = handleOf(doc, 'a', 'fade-in');
   handle.dispatchEvent(makeEvent('pointerdown', { button: 0, clientX: 0, pointerId: 9 }));
   handle.dispatchEvent(makeEvent('pointermove', { clientX: 120, pointerId: 9 }));
-  assert.strictEqual(handle.getAttribute('aria-valuenow'), '3113');
+  assert.strictEqual(handle.getAttribute('aria-valuenow'), '3120');
   const esc = makeEvent('keydown', { key: 'Escape' });
   doc.dispatchEvent(esc);
   assert.strictEqual(esc.defaultPrevented, true);
   assert.strictEqual(calls.patch.length, 0, '取消不落 patch');
   assert.strictEqual(handle.getAttribute('aria-valuenow'), '120');
-  assert.strictEqual(doc.querySelectorAll('.mv-seg')[0].querySelector('.mv-fade-in').style.width, '2.4%');
+  assert.strictEqual(doc.querySelectorAll('.mv-seg')[0].querySelector('.mv-fade-in').style.width, '2.412%');
   assert.strictEqual(handle.classList.contains('is-dragging'), false);
   handle.dispatchEvent(makeEvent('pointerup', { clientX: 120, pointerId: 9 }));
   assert.strictEqual(calls.patch.length, 0, '取消后的 pointerup 不再提交');
@@ -550,14 +550,11 @@ test('程序化换段：聚焦中的输入框也刷新，旧值不会写进新�
 });
 
 test('静默段：接缝手柄可操作，淡入淡出手柄禁用且不占 Tab 停点', () => {
-  const layout = {
-    totalSamples: 720000,
-    spans: [
-      { at: 0, len: 240000, overlap: 0 },
-      { at: 238800, len: 240000, overlap: 1200 },
-      { at: 478800, len: 240000, overlap: 1200 },
-    ],
-  };
+  const layout = E.layoutMix([
+    { start: 0, end: 240000 },
+    { start: 0, end: 240000 },
+    { start: 0, end: 240000 },
+  ], 1200);
   const { doc, calls } = makeView({
     layout,
     items: [{ id: 'a' }, { id: 's', silent: true }, { id: 'c' }],
@@ -602,4 +599,15 @@ test('零长度手柄：fade 上限为 0 时 aria-disabled 且移出 Tab 序', (
   assert.strictEqual(fade.getAttribute('aria-disabled'), 'true');
   assert.strictEqual(fade.getAttribute('tabindex'), '-1');
   assert.strictEqual(handleOf(doc, 'b', 'fade-in').getAttribute('aria-disabled'), null);
+});
+
+test('joinUnitFactor: 格/小节按网格换算，缺上下文退回毫秒', () => {
+  const ctx = { barDurAt: () => 2, cellDurAt: () => 0.25 };
+  assert.strictEqual(mixView.joinUnitFactor('ms', ctx, 0), 1);
+  assert.strictEqual(mixView.joinUnitFactor('bar', ctx, 0), 2000);
+  assert.strictEqual(mixView.joinUnitFactor('cell', ctx, 0), 250);
+  assert.strictEqual(mixView.joinUnitFactor('bar', null, 0), 1);
+  assert.strictEqual(mixView.joinUnitFactor('cell', {}, 0), 1);
+  assert.strictEqual(mixView.joinUnitFactor('bar', { barDurAt: () => NaN, cellDurAt: () => 0 }, 0), 1);
+  assert.strictEqual(mixView.joinUnitFactor('bar', { barDurAt: () => 2, cellDurAt: () => 0.25 }, 3.5), 2000);
 });

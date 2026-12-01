@@ -160,14 +160,14 @@ test('renderChannels: 立体声轨逐通道保真，单声道轨居中进入两�
   assert.deepEqual(Array.from(out.channels[1]), [0, -1, Math.fround(0.5 * g), 0]);
 });
 
-test('renderChannels: 单轨单声道与 renderMix 逐样本一致（旧工程语义）', () => {
+test('renderChannels: 单轨单声道与 renderMix2 逐样本一致', () => {
   const pcm = mono([0.1, -0.4, 0.9, -0.2, 0.3]);
   const parts = [
     { start: 0, end: 3, fadeIn: 1, fadeOut: 1 },
     { start: 2, end: 5, fadeIn: 0, fadeOut: 0, joinSamples: 1 },
   ];
-  const ref = E.renderMix(pcm, parts, 1, 22050);
-  const out = T.renderChannels([track([pcm])], parts, 1, 22050, { renderMix: E.renderMix, layoutMix: E.layoutMix });
+  const ref = E.renderMix2(pcm, parts, 1, 22050);
+  const out = T.renderChannels([track([pcm])], parts, 1, 22050, { renderMix: E.renderMix2, layoutMix: E.layoutMix });
   assert.equal(out.channels[0].length, ref.length);
   for (let i = 0; i < ref.length; i++) assert.ok(Object.is(out.channels[0][i], ref[i]), '样本 ' + i);
 });

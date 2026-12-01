@@ -228,7 +228,7 @@ test('renderMix: 输出长度 = Σ段长 − Σ有效交叉长度', () => {
   assert.equal(out.length, 10 + 6 + 20 + 4 - (6 + 7 + 4));
 });
 
-test('renderMix: 段级 joinSamples 覆盖全局交叉，0 为硬切', () => {
+test('renderMix2: 段级 joinSamples 覆盖全局交叉，0 为硬切', () => {
   const pcm = new Float32Array(64).fill(0.25);
   const parts = [
     { start: 0, end: 200, joinSamples: 999 },
@@ -237,8 +237,8 @@ test('renderMix: 段级 joinSamples 覆盖全局交叉，0 为硬切', () => {
   ];
   const layout = E.layoutMix(parts, 120);
   assert.deepEqual(layout.spans.map((s) => s.overlap), [0, 50, 0]);
-  assert.equal(layout.totalSamples, 200 + 200 - 50 + 40);
-  const out = E.renderMix(pcm, parts, 120);
+  assert.equal(layout.totalSamples, 200 + 200 + 40); // 接缝不缩短总长
+  const out = E.renderMix2(pcm, parts, 120);
   assert.equal(out.length, layout.totalSamples);
 });
 

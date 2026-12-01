@@ -444,6 +444,9 @@
         fadeInMs: Number(it.fadeInMs) || 0,
         fadeOutMs: Number(it.fadeOutMs) || 0,
         joinMs: it.joinMs == null ? null : Number(it.joinMs),
+        joinMode: it.joinMode || null,
+        fadeInCurve: it.fadeInCurve || null,
+        fadeOutCurve: it.fadeOutCurve || null,
         source: it.silent ? null : { label: name, startSec: it.startTime, endSec: it.endTime },
       };
     });
@@ -464,14 +467,52 @@
         layout: model.layout,
         items: items,
         selectedId: mixSelectedId,
+        ctx: mixGridContext(),
         T: T,
         onSelect: function (id) { mixSelectedId = id; },
         onPatch: patchMixItem,
         onPreviewSeam: previewMixSeam,
+        onEditCurve: editFadeCurve,
       });
     } else {
-      mixView.setData(model.layout, items, model.sampleRate);
+      mixView.setData(model.layout, items, model.sampleRate, mixGridContext());
     }
+  }
+
+  /** 成片尺的网格上下文：接缝时长按「格 / 小节」输入时据此换算。 */
+  function mixGridContext() {
+    const segs = state.grid ? state.grid.segments : [];
+    if (!segs.length) return null;
+    const pick = (t) => segs.find((s) => t >= s.startTime && t < s.endTime) || segs[0];
+    const dur = (t, isBar) => {
+      const s = pick(t);
+      if (!s || !s.barDur) return 0;
+      const res = Number(s.resolution) || Number(s.beatsPerBar) || 4;
+      return isBar ? s.barDur : s.barDur / (res > 0 ? res : 4);
+    };
+    return {
+      barDurAt: (t) => dur(t, true),
+      cellDurAt: (t) => dur(t, false),
+    };
+  }
+
+  /** 曲线回写：null 或不足两点 → null（回落线性斜坡）。 */
+  function normalizeCurveInput(value) {
+    if (!value || typeof MC.normalizeCurve !== 'function') return null;
+    return MC.normalizeCurve(value) || null;
+  }
+
+  /** 打开淡入 / 淡出曲线编辑器。 */
+  function editFadeCurve(field, item, curve) {
+    if (!MC.fadeCurveModal || !item) return;
+    const isIn = field === 'fadeInMs';
+    MC.fadeCurveModal.open({
+      title: isIn ? T('fadeCurve.titleIn') : T('fadeCurve.titleOut'),
+      curve: curve || null,
+      onSave: function (next) {
+        patchMixItem(item.id, isIn ? { fadeInCurve: next } : { fadeOutCurve: next });
+      },
+    });
   }
 
   /** 检查器字段回写（patch 只含被改字段；joinMs:null = 恢复跟随全局）。 */
@@ -497,6 +538,16 @@
     if (Object.prototype.hasOwnProperty.call(patch, 'joinMs')) {
       item.joinMs = patch.joinMs == null ? null : Math.max(0, Math.round(Number(patch.joinMs) || 0));
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'joinMode')) {
+      const mode = patch.joinMode;
+      item.joinMode = mode === 'equal' || mode === 'power' ? mode : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'fadeInCurve')) {
+      item.fadeInCurve = normalizeCurveInput(patch.fadeInCurve);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'fadeOutCurve')) {
+      item.fadeOutCurve = normalizeCurveInput(patch.fadeOutCurve);
+    }
     player.resetCache(); // parts 指纹含 DSP / 接缝，任何回写都让试听缓存失效
     debouncedSaveWorkspace();
     const card = Array.prototype.find.call(seqList.children || [], (c) => String(c.dataset.id) === String(id));
@@ -511,15 +562,17 @@
     ui.updateSeqInfo(seqInfo, state.sequence, seq, player.getMixDuration());
   }
 
-  /** 接缝试听：播实际拼接缓冲的接缝局部（前后各 1.5s），不是原曲区间。 */
+  /** 接缝试听：播实际拼接缓冲的接缝局部（前后各 1.5s + 整块 2t），不是原曲区间。 */
   function previewMixSeam(seam) {
     if (!seam) return;
     const sr = state.sampleRate || 1;
     const lead = Math.round(1.5 * sr);
-    const tail = Math.round(1.5 * sr) + (seam.overlapSamples || 0);
-    const result = player.previewMixRange(seam.atSample - lead, seam.atSample + tail);
+    const tail = Math.round(1.5 * sr);
+    const t = seam.overlapSamples || 0;
+    const blockAt = seam.atSample - t; // 接缝块起点（body 之前）
+    const result = player.previewMixRange(blockAt - lead, blockAt + 2 * t + tail);
     if (result.action === 'playing') {
-      status(T('mix.previewStatus', { from: ui.fmtTime((seam.atSample - lead) / sr), to: ui.fmtTime((seam.atSample + tail) / sr) }));
+      status(T('mix.previewStatus', { from: ui.fmtTime((blockAt - lead) / sr), to: ui.fmtTime((blockAt + 2 * t + tail) / sr) }));
     } else if (result.action === 'tooShort') {
       status(T('mix.previewTooShort'), 'warn');
     }
@@ -537,7 +590,8 @@
     const total = model.layout.totalSamples / model.sampleRate;
     const seams = [];
     for (let i = 1; i < model.layout.spans.length; i++) {
-      seams.push(model.layout.spans[i].at / model.sampleRate);
+      const span = model.layout.spans[i];
+      seams.push((span.at - (span.seamIn || 0)) / model.sampleRate); // 接缝块起点（body 之前）
     }
     seqProgressSeams.innerHTML = '';
     for (const s of seams) {
@@ -927,6 +981,9 @@
         lowDb: Number(it.lowDb) || 0,
         highDb: Number(it.highDb) || 0,
         joinMs: it.joinMs == null ? null : it.joinMs,
+        joinMode: it.joinMode || undefined,
+        fadeInCurve: it.fadeInCurve || undefined,
+        fadeOutCurve: it.fadeOutCurve || undefined,
         silent: !!it.silent,
         durationSec: it.silent ? it.durationSec : undefined,
         unit: it.silent ? it.unit : undefined,
@@ -970,6 +1027,8 @@
         highDb: num0(rec.highDb),
         joinMs: rec.joinMs == null || !Number.isFinite(Number(rec.joinMs))
           ? null : Math.max(0, Number(rec.joinMs)),
+        fadeInCurve: normalizeCurveInput(rec.fadeInCurve),
+        fadeOutCurve: normalizeCurveInput(rec.fadeOutCurve),
       };
       if (rec.silent) {
         it = {
@@ -1724,7 +1783,9 @@
       const sample = Math.round(mixTime * state.sampleRate);
       let index = -1;
       for (let i = 0; i < spans.length; i++) {
-        const end = i + 1 < spans.length ? spans[i + 1].at : tl.layout.totalSamples;
+        const end = i + 1 < spans.length
+          ? spans[i + 1].at - (spans[i + 1].seamIn || 0) // 接缝块起点即归下一段
+          : tl.layout.totalSamples;
         if (sample < end) { index = i; break; }
       }
       const segId = index >= 0
@@ -1747,7 +1808,7 @@
   const player = MC.player.createPlayer({
     state: state,
     sequence: seq,
-    renderMix: exp.renderMix,
+    renderMix: exp.renderMix2,
     layoutMix: exp.layoutMix,
     renderChannels: MC.tracks.renderChannels,
     getTracks: currentTracks,
@@ -2405,6 +2466,7 @@
         MC.metaModal && MC.metaModal.close && MC.metaModal.close();
         MC.autoCutModal && MC.autoCutModal.close && MC.autoCutModal.close();
         MC.metronomeModal && MC.metronomeModal.close && MC.metronomeModal.close();
+        MC.fadeCurveModal && MC.fadeCurveModal.close && MC.fadeCurveModal.close();
         manualForm.hidden = true;
         const footOverlay = document.getElementById('readmeOverlay') || document.getElementById('easterEggOverlay');
         if (footOverlay) footOverlay.remove();

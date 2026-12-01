@@ -233,11 +233,14 @@
         end: n,
         fadeIn: Math.round((item.fadeInMs / 1000) * sampleRate),
         fadeOut: Math.round((item.fadeOutMs / 1000) * sampleRate),
+        fadeInCurve: item.fadeInCurve,
+        fadeOutCurve: item.fadeOutCurve,
         silent: true,
         gainDb: dsp.gainDb,
         lowDb: dsp.lowDb,
         highDb: dsp.highDb,
         joinSamples: join,
+        joinMode: item.joinMode || undefined,
       };
     }
     return {
@@ -245,10 +248,13 @@
       end: toS(item.endTime),
       fadeIn: Math.round((item.fadeInMs / 1000) * sampleRate),
       fadeOut: Math.round((item.fadeOutMs / 1000) * sampleRate),
+      fadeInCurve: item.fadeInCurve,
+      fadeOutCurve: item.fadeOutCurve,
       gainDb: dsp.gainDb,
       lowDb: dsp.lowDb,
       highDb: dsp.highDb,
       joinSamples: join,
+      joinMode: item.joinMode || undefined,
     };
   }
 

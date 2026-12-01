@@ -66,7 +66,8 @@ test('成片排程按样本接缝分区，无原曲网格时连续音乐静音�
   const items = ['a','b'].map(id => ({ id, silent: true, unit: 'bar', bpm: 120, beatUnit: 8, beatsPerBar: 6, durationSec: 2 }));
   const parts = items.map(it => ({ id: it.id, silent: true, start: 0, end: 2000 }));
   const timeline = { parts, layout: E.layoutMix(parts, 30) };
-  assert.equal(timeline.layout.spans[1].at, 1970);
+  assert.equal(timeline.layout.seams[0].at, 1970, '接缝块起点');
+  assert.equal(timeline.layout.spans[1].at - 2 * timeline.layout.spans[1].seamIn, 1970, '进入段可视起点');
   assert.deepEqual(M.mixClicks(timeline, items, sr, null, 1.9, 2.3, 8), [{ t: 1.97, accent: true }, { t: 2.2199999999999998, accent: false }]);
   assert.deepEqual(M.mixClicks(timeline, items, sr, null, 1.98, 2.1, 8), []);
 });

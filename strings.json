@@ -487,6 +487,15 @@
     "handleFadeOut": "{name} 淡出时长",
     "handleJoin": "{name} 接缝时长",
     "msUnit": "ms",
+    "unitMs": "ms",
+    "unitCell": "格",
+    "unitBar": "小节",
+    "joinUnitAria": "接缝时长单位",
+    "joinMode": "接缝策略",
+    "joinModeAria": "接缝增益策略",
+    "joinModeAuto": "自适应",
+    "joinModeEqual": "等幅",
+    "joinModePower": "等功率",
     "msValue": "{ms} ms",
     "none": "无",
     "gain": "片段增益",
@@ -502,6 +511,20 @@
     "barRange": "第 {from}–{to} 小节",
     "span": "{from} — {to}",
     "previewStatus": "试听接缝 {from} — {to}",
-    "previewTooShort": "接缝试听区间太短"
+    "previewTooShort": "接缝试听区间太短",
+    "fadeUnitAria": "淡入淡出时长单位",
+    "curve": "曲线",
+    "curveAria": "编辑响度曲线",
+    "curveCustom": "自定义响度曲线（点击编辑）",
+    "curveLinear": "线性斜坡（点击编辑）"
+  },
+  "fadeCurve": {
+    "titleIn": "淡入曲线",
+    "titleOut": "淡出曲线",
+    "aria": "响度曲线编辑器",
+    "hint": "点击空白添加控制点，拖动调整，双击控制点删除。纵轴 0 至 −60 dB，横轴是淡入或淡出区间自身的 0–1。",
+    "linear": "恢复线性斜坡",
+    "cancel": "取消",
+    "ok": "确定"
   }
 }

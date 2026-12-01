@@ -268,10 +268,50 @@
     }
 
     /**
-     * 拼接时间轴 → 原曲时间（播放线显示用）。重叠区以「进入段」为显示来源；
-     * 静音段无原曲区间：播放线冻结在静音前位置。
+     * 拼接时间轴 → 原曲时间（播放线显示用）。接缝块前半取前一段的 [a1−t, a1+t)，
+     * 后半取进入段的 [b0−t, b0+t)；静音段无原曲区间：播放线冻结在静音前位置。
      */
     function mixToOriginalTime(mt) {
+      const { parts, layout } = timeline();
+      const sr = state.sampleRate || 1;
+      if (!layout.spans.length) return 0;
+      const m = Math.max(0, mt);
+      if (!Array.isArray(layout.seams)) return legacyMixToOriginalTime(m);
+      let lastT = 0;
+      for (let i = 0; i < layout.spans.length; i++) {
+        const span = layout.spans[i];
+        const p = parts[i] || {};
+        if (i > 0) {
+          const seam = layout.seams[i - 1];
+          if (seam) {
+            const from = seam.at / sr;
+            const half = seam.t / sr;
+            const to = from + seam.len / sr;
+            if (m < to) {
+              const prev = parts[i - 1] || {};
+              if (m < from + half) {
+                if (prev.silent) return lastT;
+                const at = prev.end / sr - half + (m - from);
+                return Math.max(prev.start / sr, Math.min(prev.end / sr + half, at));
+              }
+              if (p.silent) return lastT;
+              const at = p.start / sr - half + (m - from - half);
+              return Math.max(p.start / sr - half, Math.min(p.start / sr + half, at));
+            }
+          }
+        }
+        if (m < (span.at + span.len) / sr) {
+          if (p.silent) return lastT;
+          const at = p.start / sr + span.seamIn / sr + (m - span.at / sr);
+          return Math.max(p.start / sr, Math.min(p.end / sr, at));
+        }
+        if (!p.silent) lastT = p.end / sr;
+      }
+      return lastT;
+    }
+
+    /** 旧布局（无 seams）的映射：重叠区以「进入段」为显示来源。 */
+    function legacyMixToOriginalTime(mt) {
       const { parts, layout } = timeline();
       const sr = state.sampleRate || 1;
       if (!layout.spans.length) return 0;

@@ -1091,6 +1091,11 @@
   .modal-form input[type="number"], .modal-form select { min-width: 0; }
   .modal-form input[type="number"] { flex: 1; }
   .modal-wide { width: 720px; max-width: calc(100vw - 40px); }
+  .modal-curve { width: 480px; max-width: calc(100vw - 40px); }
+  #fcCanvas { display: block; width: 100%; height: auto; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); touch-action: none; cursor: crosshair; }
+  .fc-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+  .fc-spacer { flex: 1; }
+  .fc-actions .btn { width: auto; }
   .th-sub { font-weight: 400; color: var(--text-secondary); font-size: 10px; }
   .seg-rest { color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; }
   .seg-table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
@@ -1506,6 +1511,7 @@
   <script src="src/store.js"></script>
   <script src="src/settings.js"></script>
   <script src="src/clipDsp.js"></script>
+  <script src="src/fadeCurve.js"></script>
   <script src="src/export.js"></script>
   <script src="src/gridData.js"></script>
   <script src="src/loudness.js"></script>
@@ -1524,6 +1530,7 @@
   <script src="src/autoCutModal.js"></script>
   <script src="src/metronome.js"></script>
   <script src="src/metronomeModal.js"></script>
+  <script src="src/fadeCurveModal.js"></script>
   <script src="src/footer.js"></script>
   <script src="src/taskService.js"></script>
   <script src="src/audioWorker.js"></script>

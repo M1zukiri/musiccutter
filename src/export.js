@@ -6,12 +6,12 @@
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('./analysis.js'), require('./clipDsp.js'));
+    module.exports = factory(require('./analysis.js'), require('./clipDsp.js'), require('./fadeCurve.js'));
   } else {
     global.MC = global.MC || {};
-    Object.assign(global.MC, factory(global.MC, global.MC));
+    Object.assign(global.MC, factory(global.MC, global.MC, global.MC));
   }
-})(typeof self !== 'undefined' ? self : this, function (analysis, clipDsp) {
+})(typeof self !== 'undefined' ? self : this, function (analysis, clipDsp, fadeCurveLib) {
   'use strict';
 
   /** 获取 lamejs（浏览器全局 / Node require，二选一）。 */
@@ -30,19 +30,33 @@
   }
 
   /**
-   * 单段线性淡入淡出（就地复制后修改，不改原数据）。
+   * 单段淡入淡出（就地复制后修改，不改原数据）。
+   * 传入曲线（`[[t,dB],…]`）时按曲线增益表渲染，否则保持线性斜坡。
    * @param {Float32Array} seg
    * @param {number} fadeInSamples
    * @param {number} fadeOutSamples
+   * @param {Array<[number, number]>} [fadeInCurve]
+   * @param {Array<[number, number]>} [fadeOutCurve]
    * @returns {Float32Array}
    */
-  function applyFades(seg, fadeInSamples, fadeOutSamples) {
+  function applyFades(seg, fadeInSamples, fadeOutSamples, fadeInCurve, fadeOutCurve) {
     const out = seg.slice();
     const n = out.length;
     const fi = Math.min(fadeInSamples, n);
     const fo = Math.min(fadeOutSamples, n);
-    for (let i = 0; i < fi; i++) out[i] *= i / fi;
-    for (let i = 0; i < fo; i++) out[n - 1 - i] *= i / fo;
+    const sample = fadeCurveLib && fadeCurveLib.sampleGains ? fadeCurveLib.sampleGains : null;
+    const inTable = fi > 0 && sample ? sample(fadeInCurve, fi) : null;
+    if (inTable) {
+      for (let i = 0; i < fi; i++) out[i] *= inTable[i];
+    } else {
+      for (let i = 0; i < fi; i++) out[i] *= i / fi;
+    }
+    const outTable = fo > 0 && sample ? sample(fadeOutCurve, fo) : null;
+    if (outTable) {
+      for (let k = 0; k < fo; k++) out[n - fo + k] *= outTable[k];
+    } else {
+      for (let i = 0; i < fo; i++) out[n - 1 - i] *= i / fo;
+    }
     return out;
   }
   function crossfadeConcat(a, b, fadeSamples) {
@@ -66,20 +80,29 @@
   /**
    * 采样点布局：一次遍历算出输出总长与每段的写入位置。
    *
-   * 段间交叉长度默认取 crossfadeSamples；段自带 joinSamples 时以它为进入该段的接缝
-   * （已按源采样率取整，0 表示硬切），首段忽略。有效交叉长度还会被当前累计输出与
-   * 本段长度夹取。返回的 at / len / overlap 全是样本，结束排他；零长、反向与 NaN
-   * 段不计入 spans。有效交叉长度为非整数时抛 RangeError，与逐段拼接的历史行为一致。
+   * 段间接缝长度默认取 crossfadeSamples；段自带 joinSamples 时以它为进入该段的接缝
+   * （已按源采样率取整，0 表示硬切），首段忽略。接缝占输出 2t（前后各 t 与相邻段
+   * 交错），因此总长恒为 Σ段长；每段 body 占 T−t_in−t_out，spans 的 at 是 body 起点，
+   * overlap 是进入该段的接缝样本数（旧字段名，等价 seamIn）。seams 给出接缝块位置。
    *
    * @param {Array<{start:number,end:number,joinSamples?:number}>} parts 已排序、按样本索引
-   * @param {number} crossfadeSamples 全局默认交叉长度（样本）
-   * @returns {{totalSamples:number, spans:Array<{at:number,len:number,overlap:number}>}}
+   * @param {number} crossfadeSamples 全局默认接缝长度（样本）
+   * @returns {{totalSamples:number,
+   *   spans:Array<{at:number,len:number,overlap:number,seamIn:number,seamOut:number}>,
+   *   seams:Array<{at:number,len:number,t:number,r:number,prev:number,next:number}>}}
    */
   function layoutMix(parts, crossfadeSamples) {
-    const layout = computeMixLayout(parts, crossfadeSamples);
+    const layout = computeMixLayout2(parts, crossfadeSamples);
     return {
       totalSamples: layout.totalSamples,
-      spans: layout.spans.map((s) => ({ at: s.at, len: s.len, overlap: s.overlap })),
+      spans: layout.spans.map((s) => ({
+        at: s.at,
+        len: s.len,
+        overlap: s.seamIn,
+        seamIn: s.seamIn,
+        seamOut: s.seamOut,
+      })),
+      seams: layout.seams.map((s) => ({ at: s.at, len: s.len, t: s.t, r: s.r, prev: s.prev, next: s.next })),
     };
   }
 
@@ -101,6 +124,145 @@
       totalSamples += len - overlap;
     }
     return { totalSamples, spans };
+  }
+
+  /**
+   * 接缝增益（接缝重构：交叉总长 2t，前后各 t）。
+   *
+   * u 为交叉进程 0→1，r 为两段素材在接缝区的重合度（0 = 互不相干、1 = 同一区间）。
+   *   gA = (1−v) / √(1 − 2(1−r)·v(1−v))
+   *   gB =    v  / √(1 − 2(1−r)·v(1−v))
+   * 恒等式 gA² + gB² + 2r·gA·gB ≡ 1：输出功率期望不随 r 漂移。
+   * r=1 退化为等幅（gA+gB=1，同源信号不被染色）；r=0 在 v=0.5 处 gA=gB=√½（等功率）。
+   * @param {number} u 交叉进程 0→1
+   * @param {number} r 重合度 0→1
+   * @returns {{a:number,b:number}}
+   */
+  function seamGains(u, r) {
+    const v = Math.min(1, Math.max(0, Number(u) || 0));
+    const rr = Math.min(1, Math.max(0, Number.isFinite(Number(r)) ? Number(r) : 0));
+    const denom = Math.sqrt(Math.max(0, 1 - 2 * (1 - rr) * v * (1 - v)));
+    if (!(denom > 0)) return { a: 0, b: 0 };
+    return { a: (1 - v) / denom, b: v / denom };
+  }
+
+  /** 两个样本区间的重合长度（允许负坐标，越界由调用方补零）。 */
+  function overlapSamples(a0, a1, b0, b1) {
+    return Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+  }
+
+  /**
+   * 接缝布局：每段 = body（Ti − t_in − t_out）+ 相邻段之间长 2t 的接缝块。
+   *
+   * 与 layoutMix 的区别：总长恒为 ΣTi（旧布局会扣掉接缝），且接缝区由两段各自
+   * 延伸到「原曲里本被剪掉」的部分组成——A 播到 a1+t、B 从前导 b0−t 开始，
+   * 因此接缝里听到的是原始连续音频，而不是两段已被裁短的边缘。
+   *
+   * 约束（从左到右顺序夹取，绝不产生负 body）：
+   *   t ≤ min(T上一段, T下一段)；某段被两侧接缝夹住时 t_in + t_out ≤ Ti。
+   * @param {Array<{start:number,end:number,joinSamples?:number}>} parts 已排序、样本索引
+   * @param {number} crossfadeSamples 未单段设置的接缝时长（样本）
+   * @returns {{totalSamples:number,
+   *   spans:Array<{part:object,at:number,len:number,seamIn:number,seamOut:number}>,
+   *   seams:Array<{at:number,len:number,t:number,r:number,prev:number,next:number}>}}
+   */
+  function computeMixLayout2(parts, crossfadeSamples) {
+    const list = [];
+    for (const p of parts) if (p.end > p.start) list.push(p);
+    const n = list.length;
+    const lens = list.map((p) => Math.floor(p.end - p.start) || 0);
+    const joins = [];
+    for (let i = 0; i + 1 < n; i++) {
+      const raw = list[i + 1].joinSamples == null ? crossfadeSamples : list[i + 1].joinSamples;
+      const want = Math.max(0, Number.isFinite(raw) ? raw : 0);
+      if (Math.floor(want) !== want) throw new RangeError('offset is out of bounds');
+      joins.push(Math.min(want, lens[i], lens[i + 1]));
+    }
+    const tIns = new Array(n).fill(0);
+    const tOuts = new Array(n).fill(0);
+    for (let i = 0; i + 1 < n; i++) {
+      const t = Math.min(joins[i], lens[i] - tIns[i]);
+      tOuts[i] = t;
+      tIns[i + 1] = t;
+    }
+    const spans = [];
+    const seams = [];
+    let cursor = 0;
+    for (let i = 0; i < n; i++) {
+      const len = lens[i] - tIns[i] - tOuts[i];
+      spans.push({ part: list[i], at: cursor, len: len, seamIn: tIns[i], seamOut: tOuts[i] });
+      cursor += len;
+      if (i + 1 < n && tOuts[i] > 0) {
+        const t = tOuts[i];
+        const a1 = list[i].end;
+        const b0 = list[i + 1].start;
+        // 接缝策略：equal 强制等幅（同源不染色）、power 强制等功率、auto 按区间重合度
+        const mode = list[i + 1].joinMode;
+        const r = mode === 'equal' ? 1
+          : mode === 'power' ? 0
+            : overlapSamples(a1 - t, a1 + t, b0 - t, b0 + t) / (2 * t);
+        seams.push({ at: cursor, len: 2 * t, t: t, r: r, prev: i, next: i + 1 });
+        cursor += 2 * t;
+      }
+    }
+    return { totalSamples: cursor, spans: spans, seams: seams };
+  }
+
+  /** 单段完整输出：素材 [a0−t_in, a1+t_out) 越界补零，再施加边缘淡化。 */
+  function buildSeamSegment(pcm, span, sampleRate) {
+    const p = span.part;
+    // body 只占 T−t_in−t_out；输出里还要在两侧接缝块各播 2t，所以素材要延伸到 a0−t_in .. a1+t_out
+    const len = span.len + 2 * span.seamIn + 2 * span.seamOut;
+    let seg = new Float32Array(len);
+    if (!p.silent && len > 0) {
+      const from = p.start - span.seamIn;
+      const s0 = Math.max(0, Math.min(pcm.length, from));
+      const s1 = Math.max(0, Math.min(pcm.length, from + len));
+      if (s1 > s0) seg.set(pcm.subarray(s0, s1), s0 - from);
+      const gain = Number(p.gainDb) || 0;
+      const low = Number(p.lowDb) || 0;
+      const high = Number(p.highDb) || 0;
+      if ((gain !== 0 || low !== 0 || high !== 0) && clipDsp && typeof clipDsp.processClip === 'function') {
+        seg = clipDsp.processClip(seg, sampleRate, { gainDb: gain, lowDb: low, highDb: high });
+      }
+    }
+    return applyFades(seg, p.fadeIn || 0, p.fadeOut || 0, p.fadeInCurve, p.fadeOutCurve);
+  }
+
+  /**
+   * 按接缝布局渲染：body 直接写入，接缝块按 seamGains 混合两段素材。
+   * 输出长度 = ΣTi；t=0 时与 renderMix 逐样本等价。
+   * @param {Float32Array} pcm 完整 mono PCM
+   * @param {Array} parts 同 computeMixLayout2
+   * @param {number} crossfadeSamples
+   * @param {number} [sampleRate] 片段 DSP 采样率；缺省时跳过增益 / EQ
+   * @returns {Float32Array}
+   */
+  function renderMix2(pcm, parts, crossfadeSamples, sampleRate) {
+    const layout = computeMixLayout2(parts, crossfadeSamples);
+    if (layout.spans.length === 0) return new Float32Array(0);
+    const out = new Float32Array(layout.totalSamples);
+    const fulls = layout.spans.map((s) => buildSeamSegment(pcm, s, sampleRate));
+    for (let i = 0; i < layout.spans.length; i++) {
+      const s = layout.spans[i];
+      // full 的 [0,2t_in) 是接缝块的 B 侧（前导），body 从 2t_in 起
+      out.set(fulls[i].subarray(2 * s.seamIn, 2 * s.seamIn + s.len), s.at);
+    }
+    for (const seam of layout.seams) {
+      const a = fulls[seam.prev];
+      const b = fulls[seam.next];
+      const sa = layout.spans[seam.prev];
+      // A 在接缝块的素材起点是 a1−t；相对 full 起点（a0−t_in）的偏移 = T−t+t_in
+      const aFrom = sa.len + sa.seamIn + sa.seamOut - seam.t + sa.seamIn;
+      const total = seam.len;
+      for (let j = 0; j < total; j++) {
+        const g = seamGains(j / total, seam.r);
+        const va = j < a.length - aFrom ? a[aFrom + j] : 0;
+        const vb = j < b.length ? b[j] : 0;
+        out[seam.at + j] = g.a * va + g.b * vb;
+      }
+    }
+    return out;
   }
 
   /**
@@ -139,7 +301,7 @@
           seg = clipDsp.processClip(seg, sampleRate, { gainDb: gain, lowDb: low, highDb: high });
         }
       }
-      const faded = applyFades(seg, p.fadeIn || 0, p.fadeOut || 0);
+      const faded = applyFades(seg, p.fadeIn || 0, p.fadeOut || 0, p.fadeInCurve, p.fadeOutCurve);
       if (s.overlap > 0) {
         out.set(faded.subarray(s.overlap), s.at + s.overlap);
         for (let i = 0; i < s.overlap; i++) {
@@ -350,6 +512,9 @@
     crossfadeConcat,
     layoutMix,
     renderMix,
+    seamGains,
+    computeMixLayout2,
+    renderMix2,
     encodeWav,
     encodeMp3,
     peakNormalize,
