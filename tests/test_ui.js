@@ -12,7 +12,7 @@ global.document = {
       addEventListener() {},
       querySelector() {
         return {
-          classList: { add() {}, contains: () => false },
+          classList: { add() {}, remove() {}, contains: () => false },
           addEventListener() {},
           value: '',
         };
@@ -77,7 +77,8 @@ test('renderSequenceList: 卡片含折叠区与切换按钮（fade 默认收起�
   const html = cards[0].innerHTML || '';
   assert.ok(html.includes('seq-detail'), '含折叠区（seq-detail）');
   assert.ok(html.includes('seq-toggle'), '含展开切换按钮');
-  assert.ok(html.includes('fade-in') && html.includes('fade-out'), '淡入/淡出输入保留');
+  assert.ok(html.includes('seq-open-mix'), '含「在检查器中打开」入口');
+  assert.ok(!html.includes('fade-in') && !html.includes('fade-out'), '卡片不再直接放淡入淡出输入');
 });
 
 test('renderSequenceList: 播放中的卡片带 playing 类', () => {

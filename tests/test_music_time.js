@@ -67,9 +67,9 @@ test('成片排程按样本接缝分区，无原曲网格时连续音乐静音�
   const parts = items.map(it => ({ id: it.id, silent: true, start: 0, end: 2000 }));
   const timeline = { parts, layout: E.layoutMix(parts, 30) };
   assert.equal(timeline.layout.seams[0].at, 1970, '接缝块起点');
-  assert.equal(timeline.layout.spans[1].at - 2 * timeline.layout.spans[1].seamIn, 1970, '进入段可视起点');
-  assert.deepEqual(M.mixClicks(timeline, items, sr, null, 1.9, 2.3, 8), [{ t: 1.97, accent: true }, { t: 2.2199999999999998, accent: false }]);
-  assert.deepEqual(M.mixClicks(timeline, items, sr, null, 1.98, 2.1, 8), []);
+  assert.equal(timeline.layout.spans[1].visAt, 2000, '进入段可视起点（接缝块前半归前段）');
+  assert.deepEqual(M.mixClicks(timeline, items, sr, null, 1.9, 2.3, 8), [{ t: 2, accent: true }, { t: 2.25, accent: false }]);
+  assert.deepEqual(M.mixClicks(timeline, items, sr, null, 2.02, 2.2, 8), []);
 });
 
 test('原曲旧段在接缝之后的拍点不进入成片，下一段从自己的原曲起点计时', () => {
@@ -78,7 +78,7 @@ test('原曲旧段在接缝之后的拍点不进入成片，下一段从自己�
   const timeline = { parts, layout: require('../src/export.js').layoutMix(parts,30) };
   const clicks = M.mixClicks(timeline, parts, 1000, segs, 1.8, 2.4, 4);
   assert.equal(clicks.length, 1);
-  assert.ok(Math.abs(clicks[0].t - 2.32) < 1e-12);
+  assert.ok(Math.abs(clicks[0].t - 2.35) < 1e-12);
 });
 
 test('6/8 原曲与静音点击共用四分音符速度；长音符绝不跨过小节重音', () => {

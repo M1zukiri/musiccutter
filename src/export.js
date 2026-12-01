@@ -98,11 +98,22 @@
       spans: layout.spans.map((s) => ({
         at: s.at,
         len: s.len,
+        visAt: s.visAt,
+        visLen: s.visLen,
         overlap: s.seamIn,
         seamIn: s.seamIn,
         seamOut: s.seamOut,
       })),
-      seams: layout.seams.map((s) => ({ at: s.at, len: s.len, t: s.t, r: s.r, prev: s.prev, next: s.next })),
+      seams: layout.seams.map((s) => ({
+        at: s.at,
+        len: s.len,
+        tA: s.tA,
+        tB: s.tB,
+        t: s.tA + s.tB,
+        r: s.r,
+        prev: s.prev,
+        next: s.next,
+      })),
     };
   }
 
@@ -171,43 +182,70 @@
     for (const p of parts) if (p.end > p.start) list.push(p);
     const n = list.length;
     const lens = list.map((p) => Math.floor(p.end - p.start) || 0);
-    const joins = [];
-    for (let i = 0; i + 1 < n; i++) {
-      const raw = list[i + 1].joinSamples == null ? crossfadeSamples : list[i + 1].joinSamples;
-      const want = Math.max(0, Number.isFinite(raw) ? raw : 0);
-      if (Math.floor(want) !== want) throw new RangeError('offset is out of bounds');
-      joins.push(Math.min(want, lens[i], lens[i + 1]));
+    const fallback = Math.max(0, Number.isFinite(crossfadeSamples) ? crossfadeSamples : 0);
+    function want(v) {
+      const raw = v == null ? fallback : v;
+      const w = Math.max(0, Number.isFinite(raw) ? raw : 0);
+      if (Math.floor(w) !== w) throw new RangeError('offset is out of bounds');
+      return w;
     }
+    // 每段两侧各有一个接缝：tIn = 与前一段的接缝（本段的淡入接缝）、
+    // tOut = 与后一段的接缝（本段的淡出接缝）。旧数据只有 joinSamples
+    // （语义是「进入该段的接缝」），回退成两侧等长以保持既有听感。
     const tIns = new Array(n).fill(0);
     const tOuts = new Array(n).fill(0);
-    for (let i = 0; i + 1 < n; i++) {
-      const t = Math.min(joins[i], lens[i] - tIns[i]);
-      tOuts[i] = t;
-      tIns[i + 1] = t;
+    for (let i = 0; i < n; i++) {
+      const wantIn = i > 0
+        ? want(list[i].joinInSamples != null ? list[i].joinInSamples : list[i].joinSamples)
+        : 0;
+      const next = i + 1 < n ? list[i + 1] : null;
+      const wantOut = next
+        ? want(list[i].joinOutSamples != null
+          ? list[i].joinOutSamples
+          : (next.joinInSamples != null ? next.joinInSamples : next.joinSamples))
+        : 0;
+      // 两侧共享段长：先夹淡入、再用剩余空间夹淡出，最后回夹一次保证 body 不为负
+      let tIn = Math.min(wantIn, lens[i]);
+      let tOut = Math.min(wantOut, lens[i] - tIn);
+      tIn = Math.min(tIn, lens[i] - tOut);
+      tIns[i] = tIn;
+      tOuts[i] = tOut;
     }
     const spans = [];
     const seams = [];
     let cursor = 0;
     for (let i = 0; i < n; i++) {
       const len = lens[i] - tIns[i] - tOuts[i];
-      spans.push({ part: list[i], at: cursor, len: len, seamIn: tIns[i], seamOut: tOuts[i] });
+      // visAt / visLen 是该段在成片尺上的真实可视区间：左侧接缝块的「进入段半边」属于本段，
+      // 右侧接缝块的「前段半边」也属于本段，因此长度恰为原始段长 T。
+      spans.push({
+        part: list[i], at: cursor, len: len, seamIn: tIns[i], seamOut: tOuts[i],
+        visAt: cursor - tIns[i], visLen: lens[i],
+      });
       cursor += len;
-      if (i + 1 < n && tOuts[i] > 0) {
-        const t = tOuts[i];
-        const a1 = list[i].end;
-        const b0 = list[i + 1].start;
-        // 接缝策略：equal 强制等幅（同源不染色）、power 强制等功率、auto 按区间重合度
-        const mode = list[i + 1].joinMode;
-        const r = mode === 'equal' ? 1
-          : mode === 'power' ? 0
-            : overlapSamples(a1 - t, a1 + t, b0 - t, b0 + t) / (2 * t);
-        seams.push({ at: cursor, len: 2 * t, t: t, r: r, prev: i, next: i + 1 });
-        cursor += 2 * t;
+      if (i + 1 < n) {
+        const tA = tOuts[i];
+        const tB = tIns[i + 1];
+        const total = tA + tB;
+        // 即使接缝长度为 0 也占一个 seam，保证 seams[i] 恒对应「段 i 与段 i+1 之间」；
+        // renderMix2 在 len 为 0 时不写任何样本。
+        {
+          const a1 = list[i].end;
+          const b0 = list[i + 1].start;
+          // 接缝策略属于进入段：equal 强制等幅（同源不染色）、power 强制等功率、auto 按区间重合度
+          const mode = list[i + 1].joinMode;
+          const r = total > 0
+            ? (mode === 'equal' ? 1
+              : mode === 'power' ? 0
+                : overlapSamples(a1 - tA, a1 + tB, b0 - tA, b0 + tB) / total)
+            : 0;
+          seams.push({ at: cursor, len: total, tA: tA, tB: tB, r: r, prev: i, next: i + 1 });
+          cursor += total;
+        }
       }
     }
     return { totalSamples: cursor, spans: spans, seams: seams };
   }
-
   /** 单段完整输出：素材 [a0−t_in, a1+t_out) 越界补零，再施加边缘淡化。 */
   function buildSeamSegment(pcm, span, sampleRate) {
     const p = span.part;
@@ -252,17 +290,24 @@
       const a = fulls[seam.prev];
       const b = fulls[seam.next];
       const sa = layout.spans[seam.prev];
-      // A 在接缝块的素材起点是 a1−t；相对 full 起点（a0−t_in）的偏移 = T−t+t_in
-      const aFrom = sa.len + sa.seamIn + sa.seamOut - seam.t + sa.seamIn;
+      const sb = layout.spans[seam.next];
+      const ta = sa.len + sa.seamIn + sa.seamOut; // 本段原始样本长
+      const tA = seam.tA;
+      const tB = seam.tB;
       const total = seam.len;
       for (let j = 0; j < total; j++) {
         const g = seamGains(j / total, seam.r);
-        const va = j < a.length - aFrom ? a[aFrom + j] : 0;
-        const vb = j < b.length ? b[j] : 0;
+        const first = j < tA;
+        const rel = first ? j : j - tA;
+        // A 前半播本段尾部 [a1−tA, a1)，后半播后置延伸 [a1, a1+tB)
+        const aIdx = first ? ta - tA + sa.seamIn + rel : ta + sa.seamIn + rel;
+        // B 前半播前置延伸 [b0−tA, b0)，后半播本段头部 [b0, b0+tB)
+        const bIdx = first ? sb.seamIn - tA + rel : sb.seamIn + rel;
+        const va = aIdx >= 0 && aIdx < a.length ? a[aIdx] : 0;
+        const vb = bIdx >= 0 && bIdx < b.length ? b[bIdx] : 0;
         out[seam.at + j] = g.a * va + g.b * vb;
       }
-    }
-    return out;
+    }    return out;
   }
 
   /**

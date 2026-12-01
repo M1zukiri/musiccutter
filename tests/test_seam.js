@@ -61,7 +61,7 @@ test('computeMixLayout2: 两段等价长，接缝块占 2t、总长 = ΣTi', () 
   assert.deepEqual([L.spans[0].at, L.spans[0].len], [0, 900]);
   assert.deepEqual([L.spans[1].at, L.spans[1].len], [1100, 900]);
   assert.equal(L.seams.length, 1);
-  assert.deepEqual([L.seams[0].at, L.seams[0].len, L.seams[0].t], [900, 200, 100]);
+  assert.deepEqual([L.seams[0].at, L.seams[0].len, L.seams[0].tA, L.seams[0].tB], [900, 200, 100, 100]);
   assert.equal(L.seams[0].at + L.seams[0].len, L.spans[1].at);
 });
 
@@ -69,12 +69,13 @@ test('computeMixLayout2: t=0 硬切无接缝块、总长 = ΣTi', () => {
   const parts = [{ start: 0, end: 800 }, { start: 2000, end: 2800 }];
   const L = E.computeMixLayout2(parts, 0);
   assert.equal(L.totalSamples, 1600);
-  assert.equal(L.seams.length, 0);
+  assert.equal(L.seams.length, 1);
+  assert.equal(L.seams[0].len, 0, '硬切也占位，len 为 0');
   assert.deepEqual([L.spans[0].at, L.spans[0].len], [0, 800]);
   assert.deepEqual([L.spans[1].at, L.spans[1].len], [800, 800]);
 });
 
-test('computeMixLayout2: t 进/出夹取，body 不为负', () => {
+test('computeMixLayout2: 两侧接缝按段长夹取，body 不为负', () => {
   const parts = [
     { start: 0, end: 100 },
     { start: 500, end: 600, joinSamples: 80 },
@@ -82,17 +83,24 @@ test('computeMixLayout2: t 进/出夹取，body 不为负', () => {
   ];
   const L = E.computeMixLayout2(parts, 0);
   assert.equal(L.totalSamples, 300);
-  // 段 0 出 80；段 1 入 80、剩余 20 → 出 20；段 2 入 20
-  assert.deepEqual(L.spans.map((s) => s.len), [20, 0, 80]);
-  assert.deepEqual(L.spans.map((s) => s.seamIn), [0, 80, 20]);
-  assert.deepEqual(L.seams.map((s) => s.t), [80, 20]);
+  // 段 0 出 80；段 1 入 80、剩余 20 给淡出；段 2 入 80
+  assert.deepEqual(L.spans.map((s) => s.len), [20, 0, 20]);
+  assert.deepEqual(L.spans.map((s) => s.seamIn), [0, 80, 80]);
+  assert.deepEqual(L.spans.map((s) => s.seamOut), [80, 20, 0]);
+  assert.deepEqual(L.seams.map((s) => s.tA), [80, 20]);
+  assert.deepEqual(L.seams.map((s) => s.tB), [80, 80]);
+  // 总长守恒：Σbody + Σ接缝块 = Σ段长
+  assert.equal(L.seams.reduce((a, s) => a + s.len, 0) + L.spans.reduce((a, s) => a + s.len, 0), 300);
   for (const s of L.spans) assert.ok(s.len >= 0);
 });
 
-test('computeMixLayout2: t 不超过较短的段', () => {
+test('computeMixLayout2: 两侧接缝各自不超过本段长度', () => {
   const parts = [{ start: 0, end: 300 }, { start: 900, end: 1000, joinSamples: 500 }];
   const L = E.computeMixLayout2(parts, 0);
-  assert.equal(L.seams[0].t, 100); // min(500, 300, 100)
+  // 前段淡出吃满 300；后段淡入吃满 100，两段 body 均为 0，接缝块 400
+  assert.equal(L.seams[0].tA, 300);
+  assert.equal(L.seams[0].tB, 100);
+  assert.equal(L.seams[0].len, 400);
   assert.equal(L.totalSamples, 400);
 });
 

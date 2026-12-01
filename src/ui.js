@@ -31,7 +31,7 @@
    * @param {object} handlers
    * @param {(id:string) => void} handlers.onRemove
    * @param {(id:string, toIndex:number) => void} handlers.onMove
-   * @param {(id:string, fadeInMs:number, fadeOutMs:number) => void} handlers.onFade
+   * @param {(id:string) => void} handlers.onOpenMix
    * @param {() => void} handlers.onRender
    */
   function renderSequenceList(container, items, handlers, playingId) {
@@ -53,14 +53,13 @@
           <span class="seq-num">${idx + 1}</span>
           <span class="seq-silent">${T('seq.silentLabel')} ${fmtTime(it.durationSec || 0)}s${mus}</span>
           <span class="spacer"></span>
+          <button class="btn-mini seq-open-mix" title="${T('seq.openInInspector')}">${T('seq.openInInspector')}</button>
           <button class="btn-mini seq-toggle" title="${T('seq.fadeToggle')}" aria-expanded="false">▾</button>
           <button class="btn-mini up" title="${T('seq.up')}">↑</button>
           <button class="btn-mini down" title="${T('seq.down')}">↓</button>
           <button class="btn-mini del" title="${T('seq.del')}">✕</button>
           <span class="seq-detail" hidden>
             <span class="silent-length"></span>
-            <label class="fade">${T('seq.fadeIn')} <input type="number" class="fade-in" value="${it.fadeInMs}" min="0" max="5000" step="10" /> ${T('seq.ms')}</label>
-            <label class="fade">${T('seq.fadeOut')} <input type="number" class="fade-out" value="${it.fadeOutMs}" min="0" max="5000" step="10" /> ${T('seq.ms')}</label>
           </span>`;
       } else {
         // 主行显示按底层语义（mode）；折叠区为完整 rangeInput 编辑（小节/格 ↔ 时间起止点）
@@ -71,14 +70,13 @@
             <span class="edge-label">${T('seq.edgeEnd')}</span><span class="edge-end"></span>
           </span>
           <span class="spacer"></span>
+          <button class="btn-mini seq-open-mix" title="${T('seq.openInInspector')}">${T('seq.openInInspector')}</button>
           <button class="btn-mini seq-toggle" title="${T('seq.fadeToggle')}" aria-expanded="false">▾</button>
           <button class="btn-mini up" title="${T('seq.up')}">↑</button>
           <button class="btn-mini down" title="${T('seq.down')}">↓</button>
           <button class="btn-mini del" title="${T('seq.del')}">✕</button>
           <span class="seq-detail" hidden>
             <div class="range-edit"></div>
-            <label class="fade">${T('seq.fadeIn')} <input type="number" class="fade-in" value="${it.fadeInMs}" min="0" max="5000" step="10" /> ${T('seq.ms')}</label>
-            <label class="fade">${T('seq.fadeOut')} <input type="number" class="fade-out" value="${it.fadeOutMs}" min="0" max="5000" step="10" /> ${T('seq.ms')}</label>
           </span>`;
       }
       card.querySelector('.seq-toggle').addEventListener('click', () => {
@@ -88,30 +86,55 @@
         t.classList.toggle('open', !d.hidden);
         t.setAttribute('aria-expanded', String(!d.hidden));
       });
+      const rangeHost = card.querySelector('.range-edit');
       let compRange = null;
-      if (!it.silent && typeof MC.rangeInput === 'object' && MC.rangeInput.create) {
-        const rangeHost = card.querySelector('.range-edit');
-        if (rangeHost) {
-          compRange = MC.rangeInput.create(rangeHost, {
-            getGrid: () => handlers.getGrid(),
-            value: it,
-            onChange: (spec) => {
-              handlers.onRange(it.id, spec);
-              renderEdgeMain(card, it); // 主行显示随底层语义(mode)刷新
-            },
-          });
-        }
+      if (!it.silent && rangeHost && typeof MC.rangeInput === 'object' && MC.rangeInput.create) {
+        compRange = MC.rangeInput.create(rangeHost, {
+          getGrid: () => handlers.getGrid(),
+          value: it,
+          onChange: (spec) => {
+            handlers.onRange(it.id, spec);
+            renderEdgeMain(card, it); // 主行显示随底层语义(mode)刷新
+          },
+          onReject: () => renderEdgeMain(card, it), // 提交被拒：主行回退到数据、清草稿色
+        });
       }
       if (!it.silent) renderEdgeMain(card, it);
+      if (rangeHost) {
+        // 输入中的草稿同步到主行（灰色斜体），避免「下面已改、上面还是旧值」
+        rangeHost.addEventListener('input', (ev) => {
+          const input = ev.target;
+          const cls = (input && input.className) || '';
+          if (!/^ri-[se][bct]$/.test(cls)) return;
+          const edge = cls.charAt(3) === 's' ? 'start' : 'end';
+          const span = card.querySelector('.edge-' + edge);
+          if (!span) return;
+          const val = (suffix) => {
+            const box = card.querySelector('.ri-' + edge.charAt(0) + suffix);
+            return box && box.value != null ? String(box.value).trim() : '';
+          };
+          let text = null;
+          if (cls.charAt(4) === 't') {
+            const t = Number(val('t'));
+            text = Number.isFinite(t) ? fmtTime(t) : null;
+          } else {
+            const bar = val('b');
+            const cell = val('c');
+            if (bar !== '' || cell !== '') {
+              text = (bar === '' ? '?' : bar) + T('seq.unitBar') + ' ' + (cell === '' ? '1' : cell) + T('seq.unitCell');
+            }
+          }
+          if (text == null) return;
+          span.textContent = text;
+          span.classList.add('draft');
+        });
+      }
       if (it.invalid) card.classList.add('invalid');
       card.querySelector('.up').addEventListener('click', () => handlers.onMove(it.id, idx - 1));
       card.querySelector('.down').addEventListener('click', () => handlers.onMove(it.id, idx + 1));
       card.querySelector('.del').addEventListener('click', () => handlers.onRemove(it.id));
-      card.querySelector('.fade-in').addEventListener('change', (e) => {
-        handlers.onFade(it.id, Math.max(0, parseInt(e.target.value, 10) || 0), it.fadeOutMs);
-      });
-      card.querySelector('.fade-out').addEventListener('change', (e) => {
-        handlers.onFade(it.id, it.fadeInMs, Math.max(0, parseInt(e.target.value, 10) || 0));
+      card.querySelector('.seq-open-mix').addEventListener('click', () => {
+        if (handlers.onOpenMix) handlers.onOpenMix(it.id);
       });
       if (it.silent) {
         MC.UnitInput.mountLength(card.querySelector('.silent-length'), {
@@ -134,6 +157,7 @@
     for (const [edge, el] of [['start', s], ['end', e]]) {
       el.textContent = (it[edge + 'Mode'] || it.mode) === 'time' ? fmt(it[edge + 'Time'])
         : (it[edge + 'Bar'] ?? '?') + T('seq.unitBar') + ' ' + (it[edge + 'Cell'] ?? '?') + T('seq.unitCell');
+      el.classList.remove('draft');
     }
   }
 

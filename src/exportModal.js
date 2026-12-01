@@ -116,7 +116,6 @@
                   <option value="-23">-23 LUFS</option>
                 </select>
               </label>
-              <p class="exp-inherit">${T('export.crossfadeInherit')}<span class="exp-inherit-ms">30</span> ${T('export.crossfadeUnit')}</p>
               <label>${T('export.fadeIn')}
                 <input id="aFadeIn" type="number" min="0" max="10000" step="10" value="0" /> ms
               </label>
@@ -171,7 +170,6 @@
               <label class="exp-check">
                 <input id="vAudio" type="checkbox" checked /> ${T('export.includeAudio')}
               </label>
-              <p class="exp-inherit">${T('export.crossfadeInherit')}<span class="exp-inherit-ms">30</span> ${T('export.crossfadeUnit')}</p>
               <label>${T('export.fadeIn')}
                 <input id="vFadeIn" type="number" min="0" max="10000" step="10" value="0" /> ms
               </label>
@@ -225,7 +223,6 @@
                   <option value="-23">-23 LUFS</option>
                 </select>
               </label>
-              <p class="exp-inherit">${T('export.crossfadeInherit')}<span class="exp-inherit-ms">30</span> ${T('export.crossfadeUnit')}</p>
               <label>${T('export.fadeIn')}
                 <input id="mFadeIn" type="number" min="0" max="10000" step="10" value="0" /> ms
               </label>
@@ -276,9 +273,7 @@
       '.exp-tab:disabled{opacity:.4;cursor:not-allowed}' +
       '.exp-check{flex-direction:row !important;gap:6px !important;cursor:pointer}' +
       '.exp-group{display:flex;flex-direction:column;gap:8px;padding:9px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-md)}' +
-      '.exp-group-title{font-size:10px;font-weight:600;color:var(--text-tertiary);letter-spacing:.8px;text-transform:uppercase}' +
-      '.exp-inherit{margin:0;font-size:12px;color:var(--text-secondary)}' +
-      '.exp-inherit-ms{color:var(--text-primary);font-variant-numeric:tabular-nums}';
+      '.exp-group-title{font-size:10px;font-weight:600;color:var(--text-tertiary);letter-spacing:.8px;text-transform:uppercase}';
     document.head.appendChild(style);
     return overlay;
   }
@@ -448,10 +443,7 @@
   function open(opts, callbacks) {
     if (!overlay) overlay = buildDom();
     exportCb = callbacks.onExport || null;
-    // 交叉淡化继承工作台的全局设置（导出面板不提供覆盖入口）
-    const g = MC.loadGlobalSettings() || { crossfadeMs: 30 };
-    const inheritMs = String(Math.max(0, Number(g.crossfadeMs) || 0));
-    overlay.querySelectorAll('.exp-inherit-ms').forEach((n) => { n.textContent = inheritMs; });
+    const g = MC.loadGlobalSettings() || {};
     el('aName').value = opts.baseName || 'remix';
     el('vName').value = opts.baseName || 'remix';
     el('dName').value = (opts.baseName || 'remix') + '_grid';

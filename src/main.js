@@ -443,7 +443,8 @@
         highDb: Number(it.highDb) || 0,
         fadeInMs: Number(it.fadeInMs) || 0,
         fadeOutMs: Number(it.fadeOutMs) || 0,
-        joinMs: it.joinMs == null ? null : Number(it.joinMs),
+        joinInMs: it.joinInMs == null ? null : Number(it.joinInMs),
+    joinOutMs: it.joinOutMs == null ? null : Number(it.joinOutMs),
         joinMode: it.joinMode || null,
         fadeInCurve: it.fadeInCurve || null,
         fadeOutCurve: it.fadeOutCurve || null,
@@ -515,7 +516,7 @@
     });
   }
 
-  /** 检查器字段回写（patch 只含被改字段；joinMs:null = 恢复跟随全局）。 */
+  /** 检查器字段回写（patch 只含被改字段；joinInMs / joinOutMs 为 null 表示恢复跟随全局）。 */
   function patchMixItem(id, patch) {
     const item = state.sequence.find((it) => String(it.id) === String(id));
     if (!item || !patch) return;
@@ -535,8 +536,9 @@
     if (Object.prototype.hasOwnProperty.call(patch, 'fadeOutMs')) {
       item.fadeOutMs = Math.max(0, Math.min(5000, Math.round(Number(patch.fadeOutMs) || 0)));
     }
-    if (Object.prototype.hasOwnProperty.call(patch, 'joinMs')) {
-      item.joinMs = patch.joinMs == null ? null : Math.max(0, Math.round(Number(patch.joinMs) || 0));
+    for (const key of ['joinInMs', 'joinOutMs']) {
+      if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+      item[key] = patch[key] == null ? null : Math.max(0, Math.round(Number(patch[key]) || 0));
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'joinMode')) {
       const mode = patch.joinMode;
@@ -568,11 +570,11 @@
     const sr = state.sampleRate || 1;
     const lead = Math.round(1.5 * sr);
     const tail = Math.round(1.5 * sr);
-    const t = seam.overlapSamples || 0;
-    const blockAt = seam.atSample - t; // 接缝块起点（body 之前）
-    const result = player.previewMixRange(blockAt - lead, blockAt + 2 * t + tail);
+    const blockLen = seam.blockSamples || 0; // 两侧接缝块相加
+    const blockAt = seam.atSample; // 接缝块起点
+    const result = player.previewMixRange(blockAt - lead, blockAt + blockLen + tail);
     if (result.action === 'playing') {
-      status(T('mix.previewStatus', { from: ui.fmtTime((blockAt - lead) / sr), to: ui.fmtTime((blockAt + 2 * t + tail) / sr) }));
+      status(T('mix.previewStatus', { from: ui.fmtTime((blockAt - lead) / sr), to: ui.fmtTime((blockAt + blockLen + tail) / sr) }));
     } else if (result.action === 'tooShort') {
       status(T('mix.previewTooShort'), 'warn');
     }
@@ -604,6 +606,15 @@
     seqProgressTime.textContent = ui.fmtTime(0) + ' / ' + ui.fmtTime(total);
     seqProgressFill.style.width = '0%';
     seqProgressKnob.style.left = '0%';
+    syncInlineTransport();
+  }
+
+  /** 进度条旁的就地按钮跟随传送控件可用性。 */
+  function syncInlineTransport() {
+    for (const pair of [['seqPlayInline', btnPlaySeq], ['seqStopInline', btnStop]]) {
+      const node = $(pair[0]);
+      if (node) node.disabled = pair[1].disabled;
+    }
   }
 
   /** 播放中更新进度条（mix 时间轴，秒）。 */
@@ -621,11 +632,20 @@
   function seekMix(mt) {
     applyPlayResult(player.seekMix(mt));
   }
+  /** 从序列卡片跳到成片检查器：选中该段并把它滚进视野。 */
+  function openInMixInspector(id) {
+    if (!mixView) return;
+    if (mixView.setSelected(id) === false && mixView.getSelected() !== id) return;
+    const host = document.getElementById('mixEditor');
+    if (host && host.scrollIntoView) host.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    status(T('status.inspectorOpened'));
+  }
+
   function renderAll() {
     ui.renderSequenceList(seqList, state.sequence, {
       onRemove: removeItem,
       onMove: moveItem,
-      onFade: setFade,
+      onOpenMix: openInMixInspector,
       onRange: setRange,
       onSilentDur: setSilentDur,
       getGrid: () => state.grid,
@@ -634,6 +654,7 @@
     renderSeqProgress();
     refreshMixView();
     btnPlaySeq.disabled = !state.sequence.length || anyInvalid();
+    syncInlineTransport();
     refreshTrackPanel();
     updateQuickBar();
     renderWave();
@@ -980,7 +1001,8 @@
         gainDb: Number(it.gainDb) || 0,
         lowDb: Number(it.lowDb) || 0,
         highDb: Number(it.highDb) || 0,
-        joinMs: it.joinMs == null ? null : it.joinMs,
+        joinInMs: it.joinInMs == null ? null : it.joinInMs,
+    joinOutMs: it.joinOutMs == null ? null : it.joinOutMs,
         joinMode: it.joinMode || undefined,
         fadeInCurve: it.fadeInCurve || undefined,
         fadeOutCurve: it.fadeOutCurve || undefined,
@@ -1016,6 +1038,13 @@
     return Number.isFinite(n) ? n : 0;
   }
 
+  /** 同 num0，但 null / 非法值保留 null——接缝字段用 null 表示「跟随全局」。 */
+  function num0OrNull(v) {
+    if (v == null) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(0, n) : null;
+  }
+
   function restoreSequence(list) {
     state.sequence = [];
     if (!Array.isArray(list)) return;
@@ -1025,8 +1054,8 @@
         gainDb: num0(rec.gainDb),
         lowDb: num0(rec.lowDb),
         highDb: num0(rec.highDb),
-        joinMs: rec.joinMs == null || !Number.isFinite(Number(rec.joinMs))
-          ? null : Math.max(0, Number(rec.joinMs)),
+        joinInMs: num0OrNull(rec.joinInMs != null ? rec.joinInMs : rec.joinMs),
+        joinOutMs: num0OrNull(rec.joinOutMs),
         fadeInCurve: normalizeCurveInput(rec.fadeInCurve),
         fadeOutCurve: normalizeCurveInput(rec.fadeOutCurve),
       };
@@ -2151,6 +2180,11 @@
         stemInput.value = '';
         if (files.length) importStems(files);
       });
+    }
+    // 进度条旁的就地播放/停止：与传送控件同源，避免用户在长页面上往回滚
+    for (const pair of [['seqPlayInline', btnPlaySeq], ['seqStopInline', btnStop]]) {
+      const node = $(pair[0]);
+      if (node) node.addEventListener('click', () => pair[1].click());
     }
     if (btnHintOpen) btnHintOpen.addEventListener('click', () => fileInput.click()); // 空态引导卡主按钮
     initVideoResizer(); // 视频预览宽度拖拽条（批注 a1）

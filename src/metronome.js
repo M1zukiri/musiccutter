@@ -156,7 +156,7 @@
     // 段的可视起点 = body 起点回退接缝块（2·seamIn），段间无缝衔接
     const visibleStart = (i) => {
       const span = layout.spans[i];
-      return (span.at - 2 * (span.seamIn || 0)) / sampleRate;
+      return (span.visAt != null ? span.visAt : span.at - (span.seamIn || 0)) / sampleRate;
     };
     for (let i = 0; i < layout.spans.length; i++) {
       const start = visibleStart(i);

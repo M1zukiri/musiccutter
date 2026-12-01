@@ -30,8 +30,8 @@ test('layoutMix: 两段默认接缝，总长 = Σ段长且接缝块占 2t', () =
   assert.deepEqual(layout.spans.map((s) => s.overlap), [0, 100]);
   assert.equal(layout.seams.length, 1);
   assert.deepEqual(
-    [layout.seams[0].at, layout.seams[0].len, layout.seams[0].t],
-    [900, 200, 100]
+    [layout.seams[0].at, layout.seams[0].len, layout.seams[0].tA, layout.seams[0].tB],
+    [900, 200, 100, 100]
   );
 });
 
@@ -48,12 +48,12 @@ test('layoutMix: 接缝块首尾与相邻段 body 恰好相接', () => {
     const next = layout.spans[k + 1];
     assert.equal(seam.at, prev.at + prev.len, '接缝块紧接前一段 body');
     assert.equal(next.at, seam.at + seam.len, '下一段 body 紧接接缝块');
-    assert.equal(seam.len, 2 * seam.t);
+    assert.equal(seam.len, seam.tA + seam.tB);
   }
   assert.equal(layout.totalSamples, 1500);
 });
 
-test('layoutMix: joinSamples 属于进入该段的接缝，首段忽略、0 为硬切', () => {
+test('layoutMix: joinSamples 属于进入该段的接缝，两侧等长，首段忽略、0 为硬切', () => {
   const layout = E.layoutMix([
     { start: 0, end: 400, joinSamples: 999 },
     { start: 0, end: 400, joinSamples: 0 },
@@ -61,24 +61,29 @@ test('layoutMix: joinSamples 属于进入该段的接缝，首段忽略、0 为�
   ], 50);
   assert.deepEqual(layout.spans.map((s) => s.seamIn), [0, 0, 30]);
   assert.deepEqual(layout.spans.map((s) => s.seamOut), [0, 30, 0]);
-  assert.equal(layout.seams.length, 1, '硬切不产生接缝块');
+  assert.equal(layout.seams[1].tA, 30, '前一段的淡出接缝取后一段的进入接缝');
+  assert.equal(layout.seams[1].tB, 30);
+  assert.equal(layout.seams.length, 2, 'seams 与相邻段一一对应，硬切占位 len 0');
+  assert.equal(layout.seams[0].len, 0, '硬切块长度为 0');
   assert.equal(layout.totalSamples, 1200);
 });
 
-test('layoutMix: 接缝长度受两侧段长夹取', () => {
+test('layoutMix: 两侧接缝各自受本段长度夹取', () => {
   const layout = E.layoutMix([{ start: 0, end: 100 }, { start: 0, end: 40 }], 999);
-  assert.equal(layout.seams[0].t, 40);
+  assert.equal(layout.seams[0].tA, 100, '前段淡出吃满整段');
+  assert.equal(layout.seams[0].tB, 40, '后段淡入吃满整段');
   assert.equal(layout.totalSamples, 140);
   const zero = E.layoutMix([{ start: 0, end: 10 }, { start: 0, end: 10 }], 999);
-  assert.equal(zero.seams[0].t, 10);
+  assert.equal(zero.seams[0].tA, 10);
+  assert.equal(zero.seams[0].tB, 10);
   assert.deepEqual(zero.spans.map((s) => s.len), [0, 0]);
 });
 
 test('layoutMix: 同一段两侧接缝之和不超过段长', () => {
   const parts = [
     { start: 0, end: 900 },
-    { start: 0, end: 100, joinSamples: 60 },
-    { start: 0, end: 900, joinSamples: 60 },
+    { start: 0, end: 100, joinInSamples: 60, joinOutSamples: 60 },
+    { start: 0, end: 900, joinInSamples: 60 },
   ];
   const layout = E.layoutMix(parts, 0);
   const mid = layout.spans[1];
@@ -213,4 +218,21 @@ test('Node 渲染 WAV 读回：2×2 秒@22050 → 88200 样本', () => {
     try { fs.unlinkSync(tmp + '.f32.wav'); } catch (e) { /* 已删除 */ }
     try { fs.unlinkSync(tmp + '.i16.wav'); } catch (e) { /* 已删除 */ }
   }
+});
+
+test('短段被边接缝吃满：body 为 0 时布局仍自洽', () => {
+  // 两段各 220 样本（10 ms @22050），全局交叉 661 样本（30 ms）→ 每段接缝吃满整段
+  const parts = [{ start: 0, end: 220 }, { start: 1000, end: 1220 }];
+  const layout = E.layoutMix(parts, 661);
+  assert.equal(layout.spans[0].len, 0, '首段 body 被 30ms 接缝吃满');
+  assert.equal(layout.spans[0].seamOut, 220);
+  assert.equal(layout.spans[1].len, 0, '次段 body 同样为 0');
+  assert.equal(layout.spans[1].seamIn, 220);
+  assert.equal(layout.seams.length, 1);
+  assert.equal(layout.seams[0].len, 440, '两侧各 220 样本');
+  assert.equal(layout.totalSamples, 440, '总长仍是 Σ段长');
+  const pcm = new Float32Array(1220).fill(0.25);
+  const out = E.renderMix2(pcm, parts, 661, 22050);
+  assert.equal(out.length, 440, '输出长度 = totalSamples');
+  assert.ok(out.every((v) => Number.isFinite(v) && Math.abs(v) <= 1), '输出无 NaN/溢出');
 });

@@ -268,8 +268,8 @@
     }
 
     /**
-     * 拼接时间轴 → 原曲时间（播放线显示用）。接缝块前半取前一段的 [a1−t, a1+t)，
-     * 后半取进入段的 [b0−t, b0+t)；静音段无原曲区间：播放线冻结在静音前位置。
+     * 拼接时间轴 → 原曲时间（播放线显示用）。接缝块前半是前一段的尾部 [a1−tA, a1)，
+     * 后半是进入段的头部 [b0, b0+tB)；静音段无原曲区间：播放线冻结在静音前位置。
      */
     function mixToOriginalTime(mt) {
       const { parts, layout } = timeline();
@@ -285,18 +285,16 @@
           const seam = layout.seams[i - 1];
           if (seam) {
             const from = seam.at / sr;
-            const half = seam.t / sr;
+            const tA = seam.tA / sr; // 前一段的淡出接缝
             const to = from + seam.len / sr;
             if (m < to) {
               const prev = parts[i - 1] || {};
-              if (m < from + half) {
+              if (m < from + tA) {
                 if (prev.silent) return lastT;
-                const at = prev.end / sr - half + (m - from);
-                return Math.max(prev.start / sr, Math.min(prev.end / sr + half, at));
+                return prev.end / sr - tA + (m - from);
               }
               if (p.silent) return lastT;
-              const at = p.start / sr - half + (m - from - half);
-              return Math.max(p.start / sr - half, Math.min(p.start / sr + half, at));
+              return p.start / sr + (m - from - tA);
             }
           }
         }

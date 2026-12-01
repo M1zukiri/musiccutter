@@ -4,16 +4,17 @@
  * 界面只消费传入的布局，不自己推导第二份时间轴：
  *   layout = { totalSamples, spans: [{ at, len, overlap }] }  // 全部为输出采样点，结束排他
  *   items  = [{ id, name?, silent?, gainDb?, lowDb?, highDb?,
- *               fadeInMs?, fadeOutMs?, joinMs?,
+ *               fadeInMs?, fadeOutMs?, joinInMs?, joinOutMs?,
  *               source?: { label?, startSec?, endSec? } }]
  *
  * 约定：
  *   - 段位置（left/width）、成片时间、接缝样本数全部来自 layout；sampleRate 只用于显示换算。
  *   - items 与 layout.spans 按数组顺序一一对应（布局里没有 id），顺序由宿主保证。
  *   - gainDb ±24 dB，lowDb / highDb ±12 dB（PR02 核心），缺省 0，不改写调用方数据。
- *   - joinMs 属于进入该段的接缝：显式 0 为硬切；未提供（undefined / null）表示跟随全局，
- *     此时显示 layout 的 overlap 实际值，检查器标注「全局」。恢复继承用 onPatch(id, { joinMs: null })。
- *   - joinMs 上限与 PR01 computeMixLayout 同源：min(本段 at + overlap, 本段 len)，不是前一段长度。
+ *   - joinInMs 是本段与前一段的接缝（淡入接缝），joinOutMs 是本段与后一段的接缝（淡出接缝）：
+ *     显式 0 为硬切；未提供（null）表示跟随对侧的实际值（同一接缝两侧默认等长）。
+ *     恢复继承用 onPatch(id, { joinInMs: null }) / onPatch(id, { joinOutMs: null })。
+ *   - 两侧接缝共享段长：本侧上限 = 段长 − 另一侧实际占用（首段无 joinIn、末段无 joinOut）。
  *   - 极短段（宽 < 2%）另有编号清单，键盘/鼠标都能选中，时间轴本身不设最小宽度。
  *   - 拖动中按 Esc 取消（document 级监听，焦点在界面外也生效），不提交、恢复绘制与 ARIA。
  *   - 所有修改经 onPatch(id, patch) 回传，patch 只含被改字段；本模块不拥有数据模型。
@@ -38,6 +39,8 @@
   'use strict';
 
   const FADE_MAX_MS = 5000;
+// 成片尺上极短段的最小可视宽度（px）：低于它按 6px 竖条画，并用斜纹表示被压缩
+const MIN_SEG_PX = 6;
   const GAIN_DB_MIN = -24;
   const GAIN_DB_MAX = 24;
   const EQ_DB_MIN = -12;
@@ -52,7 +55,8 @@
     highDb: { min: EQ_DB_MIN, max: EQ_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.high' },
     fadeInMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeIn' },
     fadeOutMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeOut' },
-    joinMs: { min: 0, max: 0, step: STEP_MS, kind: 'ms', labelKey: 'mix.join' },
+    joinInMs: { min: 0, max: 0, step: STEP_MS, kind: 'ms', labelKey: 'mix.joinIn' },
+    joinOutMs: { min: 0, max: 0, step: STEP_MS, kind: 'ms', labelKey: 'mix.joinOut' },
   };
 
   const STYLE_ID = 'mixview-style';
@@ -61,17 +65,25 @@
     '--mv-line:var(--border-subtle,#afc2bd);--mv-accent:var(--accent,#145da2);',
     '--mv-on-accent:var(--accent-fg,#ffffff);--mv-panel:var(--panel,#f8faf5);',
     '--mv-paper:var(--wave-bg,#d2e5de);',
-    'display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--mv-line);',
+    'display:grid;grid-template-columns:minmax(0,1fr) 320px;',
+    'grid-template-areas:"head head" "lane insp" "jump insp";',
+    'gap:8px 12px;padding:10px;border:1px solid var(--mv-line);',
     'border-radius:3px;background:var(--mv-panel);color:var(--mv-fg);',
     "font:13px/1.45 'Microsoft YaHei','PingFang SC',sans-serif}",
     '.mixview [hidden]{display:none!important}',
-    '.mv-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+    '@media (max-width:900px){.mixview{grid-template-columns:1fr;',
+    'grid-template-areas:"head" "lane" "jump" "insp"}',
+    '.mv-inspector{border-left:0;border-top:1px solid var(--mv-line)}}',
+    '.mv-head{grid-area:head;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}',
     '.mv-title{margin:0;font-size:15px;letter-spacing:.02em}',
     '.mv-summary{font:12px Consolas,monospace;color:var(--mv-mute);font-variant-numeric:tabular-nums}',
-    '.mv-lane-wrap{display:flex;flex-direction:column;gap:2px}',
+    '.mv-lane-wrap{grid-area:lane;display:flex;flex-direction:column;gap:2px;min-width:0}',
     '.mv-lane{position:relative;height:56px;margin:0 10px;background:var(--mv-paper);',
     'border:1px solid var(--mv-line)}',
     '.mv-seg{position:absolute;top:0;bottom:0;min-width:0}',
+    '.mv-seg.is-thin .mv-seg-btn{padding:0;border-right:0;',
+    'background:repeating-linear-gradient(45deg,var(--mv-accent) 0 2px,transparent 2px 4px);opacity:.7}',
+    '.mv-seg.is-thin .mv-letter,.mv-seg.is-thin .mv-name,.mv-seg.is-thin .mv-dur{display:none}',
     '.mv-seg-btn{position:absolute;inset:0;display:flex;align-items:center;gap:4px;padding:0 6px;',
     'overflow:hidden;background:transparent;border:0;border-right:1px solid var(--mv-line);',
     'color:inherit;font:inherit;text-align:left;cursor:pointer}',
@@ -93,11 +105,13 @@
     'color:var(--mv-on-accent);font:9px/1 Consolas,monospace}',
     '.mv-hi::before{content:"▸"}',
     '.mv-ho::before{content:"◂"}',
-    '.mv-hj::before{content:"⊥"}',
+    '.mv-hji::before{content:"⇤"}',
+    '.mv-hjo::before{content:"⇥"}',
     '.mv-handle[aria-disabled="true"]{opacity:.4;cursor:default;pointer-events:none}',
     '.mv-hi{left:0;bottom:0;transform:translateX(-50%)}',
     '.mv-ho{right:0;bottom:14px;transform:translateX(50%)}',
-    '.mv-hj{left:0;top:1px;transform:translateX(-50%);width:12px;height:14px;border-radius:0 0 3px 3px}',
+    '.mv-hji{left:0;top:1px;transform:translateX(-50%);width:12px;height:14px;border-radius:0 0 3px 3px}',
+    '.mv-hjo{right:0;top:1px;transform:translateX(50%);width:12px;height:14px;border-radius:0 0 3px 3px}',
     '.mv-tip{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);padding:1px 5px;',
     'border:1px solid var(--mv-line);background:var(--mv-panel);font:11px Consolas,monospace;',
     'white-space:nowrap;opacity:0;pointer-events:none;z-index:6}',
@@ -113,27 +127,32 @@
     'color:inherit;font:11px Consolas,monospace;cursor:pointer;border-radius:2px}',
     '.mv-jump-btn[aria-pressed="true"]{background:var(--mv-accent);border-color:var(--mv-accent);',
     'color:var(--mv-on-accent)}',
-    '.mv-empty{padding:14px;text-align:center;color:var(--mv-mute);font-size:12px}',
-    '.mv-inspector{display:flex;flex-direction:column;gap:6px;padding:8px 10px;',
-    'border-top:1px solid var(--mv-line)}',
+    '.mv-empty{grid-area:lane;padding:14px;text-align:center;color:var(--mv-mute);font-size:12px}',
+    '.mv-inspector{grid-area:insp;display:flex;flex-direction:column;gap:6px;padding:8px 10px;',
+    'border-left:1px solid var(--mv-line);min-width:0}',
     '.mv-insp-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}',
     '.mv-tag{font:700 10px Consolas,monospace;letter-spacing:.08em;color:var(--mv-fg)}',
     '.mv-insp-title{margin:0;font-size:15px}',
     '.mv-insp-letter{color:var(--mv-fg)}',
     '.mv-note{color:var(--mv-mute);font-size:11px}',
     '.mv-status{margin:0;font-size:11px;color:var(--mv-mute)}',
-    '.mv-map{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));',
-    'gap:6px 8px;margin:0}',
-    '.mv-map div{display:flex;align-items:baseline;justify-content:space-between;gap:8px;',
-    'border:1px solid var(--mv-line);border-radius:2px;padding:1px 6px;background:var(--mv-paper)}',
+    '.mv-map{display:flex;flex-wrap:wrap;gap:2px 12px;margin:0}',
+    '.mv-map div{display:inline-flex;align-items:baseline;gap:4px;padding:0;border:0;background:transparent}',
     '.mv-map dt{color:var(--mv-mute);font-size:12px}',
-    '.mv-map dd{margin:0;font:12px Consolas,monospace;text-align:right;font-variant-numeric:tabular-nums}',
-    '.mv-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:6px 8px}',
-    '@media (max-width:480px){.mv-fields{grid-template-columns:1fr}}',
-    '.mv-field{display:flex;align-items:center;gap:4px;min-width:0;',
+    '.mv-map dd{margin:0;font:12px Consolas,monospace;font-variant-numeric:tabular-nums}',
+    '.mv-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 6px}',
+    '.mv-field[data-mv-row="fadeInMs"],.mv-field[data-mv-row="fadeOutMs"],',
+    '.mv-field[data-mv-row="joinInMs"],.mv-field[data-mv-row="joinOutMs"],',
+    '.mv-mode-row{grid-column:1/-1}',
+    '.mv-group{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 8px}',
+    '.mv-group-title{grid-column:1/-1;margin:2px 0 0;font:700 10px Consolas,monospace;',
+    'letter-spacing:.08em;color:var(--mv-mute)}',
+    '@media (max-width:520px){.mv-group{grid-template-columns:1fr}}',
+    '@media (max-width:900px){.mv-fields{grid-template-columns:repeat(3,minmax(0,1fr))}}',
+    '.mv-field{display:flex;align-items:center;gap:3px;min-width:0;',
     'border:1px solid var(--mv-line);border-radius:2px;padding:2px 6px;background:var(--mv-paper)}',
     '.mv-field-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mv-mute);font-size:12px;white-space:nowrap}',
-    '.mv-input{flex:0 0 auto;width:62px;background:transparent;border:1px solid var(--mv-line);color:inherit;',
+    '.mv-input{flex:0 0 auto;width:48px;background:transparent;border:1px solid var(--mv-line);color:inherit;',
     'font:12px Consolas,monospace;padding:1px 4px;border-radius:2px;text-align:right;',
     'font-variant-numeric:tabular-nums}',
     '.mv-input:disabled{opacity:.45}',
@@ -197,22 +216,34 @@
         : (span && span.overlap != null ? span.overlap : 0)));
       const seamOut = Math.round(Number(span && span.seamOut != null ? span.seamOut : 0));
       if (!Number.isFinite(at) || at < 0) throw new TypeError('mixView: layout.spans[' + i + '].at 非法');
-      if (!Number.isFinite(len) || len <= 0) throw new TypeError('mixView: layout.spans[' + i + '].len 必须是正样本数');
+      // body 可以为 0：接缝吃满整段时该段内容全部由接缝块表达（总长仍为 Σ段长）
+      if (!Number.isFinite(len) || len < 0) throw new TypeError('mixView: layout.spans[' + i + '].len 必须是非负样本数');
       if (!Number.isFinite(seamIn) || seamIn < 0) throw new TypeError('mixView: layout.spans[' + i + '].seamIn 非法');
       if (!Number.isFinite(seamOut) || seamOut < 0) throw new TypeError('mixView: layout.spans[' + i + '].seamOut 非法');
       if (at + len > totalSamples) throw new TypeError('mixView: layout.spans[' + i + '] 超出 totalSamples');
-      return { at, len, overlap: seamIn, seamIn, seamOut };
+      // 可视区间由布局给出；缺失时按「左侧接缝块归本段」回推
+      const visAt = Number.isFinite(Number(span && span.visAt)) ? Math.round(Number(span.visAt)) : at - seamIn;
+      const visLen = Number.isFinite(Number(span && span.visLen)) ? Math.round(Number(span.visLen)) : len + seamIn + seamOut;
+      return { at, len, overlap: seamIn, seamIn, seamOut, visAt, visLen };
     });
     if (spans.length && totalSamples === 0) throw new TypeError('mixView: 有片段时 totalSamples 必须为正');
     const seams = Array.isArray(layout.seams)
-      ? layout.seams.map((s) => ({
-        at: Math.round(Number(s && s.at)) || 0,
-        len: Math.round(Number(s && s.len)) || 0,
-        t: Math.round(Number(s && s.t)) || 0,
-        r: Number.isFinite(Number(s && s.r)) ? Number(s.r) : 1,
-        prev: Number(s && s.prev) || 0,
-        next: Number(s && s.next) || 0,
-      }))
+      ? layout.seams.map((s) => {
+        const len = Math.round(Number(s && s.len)) || 0;
+        // 旧布局只有单一 t：两侧等长
+        const tA = Number.isFinite(Number(s && s.tA)) ? Math.round(Number(s.tA)) : Math.round(len / 2) || Math.round(Number(s && s.t)) || 0;
+        const tB = Number.isFinite(Number(s && s.tB)) ? Math.round(Number(s.tB)) : Math.round(len / 2) || Math.round(Number(s && s.t)) || 0;
+        return {
+          at: Math.round(Number(s && s.at)) || 0,
+          len,
+          tA,
+          tB,
+          t: tA + tB,
+          r: Number.isFinite(Number(s && s.r)) ? Number(s.r) : 1,
+          prev: Number(s && s.prev) || 0,
+          next: Number(s && s.next) || 0,
+        };
+      })
       : [];
     return { totalSamples, spans, seams };
   }
@@ -228,11 +259,11 @@
 
   /** 段在成片轴上的几何：body + 两侧接缝块，相邻段首尾恰好相接。 */
   function segGeom(span) {
-    // 接缝块整体归进入段：段的可视区间 = [at − 2·t_in, at + len)，接缝块画在段首
-    const seamIn = span.seamIn || 0;
-    const seamOut = span.seamOut || 0;
-    const lead = seamIn * 2;
-    return { left: span.at - lead, width: span.len + lead, seamIn: seamIn, seamOut: seamOut };
+    // 段在尺上的可视区间由布局给出（visAt / visLen）：右侧接缝块的「前段半边」也算本段，
+    // 因此可视长度恰为原始段长，相邻两段首尾相接、接缝块被前后各占一半。
+    const left = span.visAt == null ? span.at : span.visAt;
+    const width = span.visLen == null ? span.len : span.visLen;
+    return { left, width, seamIn: span.seamIn || 0, seamOut: span.seamOut || 0 };
   }
 
   /** 接缝单位换算：1 格 / 1 小节对应多少毫秒（按所在位置的网格段）；无效上下文退回毫秒。 */
@@ -256,14 +287,21 @@
     if (field === 'fadeInMs' || field === 'fadeOutMs') {
       return { min: 0, max: Math.max(0, Math.min(FADE_MAX_MS, Math.floor(lenMs))) };
     }
-    if (field === 'joinMs') {
-      if (index <= 0) return { min: 0, max: 0 };
-      // 接缝 t ≤ min(前一段长, 本段长)；两侧同时夹取由布局层保证
-      const prev = layout.spans[index - 1];
-      const cap = Math.min(prev ? totalOf(prev) : totalOf(span), totalOf(span));
+    if (field === 'joinInMs' || field === 'joinOutMs') {
+      // 首段没有淡入接缝、末段没有淡出接缝
+      if (field === 'joinInMs' && index <= 0) return { min: 0, max: 0 };
+      if (field === 'joinOutMs' && index >= layout.spans.length - 1) return { min: 0, max: 0 };
+      // 两侧接缝共享本段长度：本侧上限 = 段长 − 另一侧实际占用
+      const other = field === 'joinInMs' ? (span.seamOut || 0) : (span.seamIn || 0);
+      const cap = Math.max(0, totalOf(span) - other);
       return { min: 0, max: Math.max(0, Math.floor((cap / sampleRate) * 1000)) };
     }
     return { min: spec.min, max: spec.max };
+  }
+
+  /** 接缝类字段：两侧各一个，首段无淡入接缝、末段无淡出接缝。 */
+  function isJoinField(field) {
+    return field === 'joinInMs' || field === 'joinOutMs';
   }
 
   function clampField(field, value, limits) {
@@ -302,14 +340,15 @@
         highDb: clampField('highDb', num('highDb'), limitsFor('highDb', i, layout, sampleRate)),
         fadeInMs: clampField('fadeInMs', num('fadeInMs'), limitsFor('fadeInMs', i, layout, sampleRate)),
         fadeOutMs: clampField('fadeOutMs', num('fadeOutMs'), limitsFor('fadeOutMs', i, layout, sampleRate)),
-        joinMs: null,
+        joinInMs: null,
+        joinOutMs: null,
         joinMode: item.joinMode === 'equal' || item.joinMode === 'power' ? item.joinMode : null,
         fadeInCurve: Array.isArray(item.fadeInCurve) ? item.fadeInCurve : null,
         fadeOutCurve: Array.isArray(item.fadeOutCurve) ? item.fadeOutCurve : null,
         source: null,
       };
-      if (item.joinMs != null) {
-        out.joinMs = clampField('joinMs', item.joinMs, limitsFor('joinMs', i, layout, sampleRate));
+      for (const key of ['joinInMs', 'joinOutMs']) {
+        if (item[key] != null) out[key] = clampField(key, item[key], limitsFor(key, i, layout, sampleRate));
       }
       const src = item.source;
       if (src && typeof src === 'object') {
@@ -323,19 +362,19 @@
     });
   }
 
-  /** 接缝显示值：未单段设置时取布局实际采用值（seams[k].t），显式 0 保持硬切。 */
-  function joinValue(index, items_, layout, sampleRate) {
+  /** 某个接缝字段的显示值：未单段设置时取布局实际采用的那一侧（显式 0 保持硬切）。 */
+  function joinValue(field, index, items_, layout, sampleRate) {
     const item = items_[index];
     if (!item) return 0;
-    const limits = limitsFor('joinMs', index, layout, sampleRate);
-    if (item.joinMs != null) return clampField('joinMs', item.joinMs, limits);
-    const seam = layout.seams && layout.seams[index - 1];
-    const t = seam ? seam.t : 0;
-    return clampField('joinMs', (t / sampleRate) * 1000, limits);
+    const limits = limitsFor(field, index, layout, sampleRate);
+    if (item[field] != null) return clampField(field, item[field], limits);
+    const seam = layout.seams && (field === 'joinInMs' ? layout.seams[index - 1] : layout.seams[index]);
+    const t = seam ? (field === 'joinInMs' ? seam.tB : seam.tA) : 0;
+    return clampField(field, (t / sampleRate) * 1000, limits);
   }
 
   function fieldValue(field, index, items_, layout, sampleRate) {
-    if (field === 'joinMs') return joinValue(index, items_, layout, sampleRate);
+    if (field === 'joinInMs' || field === 'joinOutMs') return joinValue(field, index, items_, layout, sampleRate);
     const item = items_[index];
     if (!item) return 0;
     return clampField(field, item[field], limitsFor(field, index, layout, sampleRate));
@@ -343,8 +382,9 @@
 
   /** 手柄键盘步进：淡出手柄在右边缘，左键加长；其余右键加长。 */
   function stepHandleValue(field, key, shiftKey, current, limits) {
-    if (field !== 'fadeInMs' && field !== 'fadeOutMs' && field !== 'joinMs') return null;
-    const dir = field === 'fadeOutMs' ? -1 : 1;
+    if (field !== 'fadeInMs' && field !== 'fadeOutMs' && field !== 'joinInMs' && field !== 'joinOutMs') return null;
+    // 右缘把手（淡出 / 淡出接缝）左键加长，其余右键加长
+    const dir = field === 'fadeOutMs' || field === 'joinOutMs' ? -1 : 1;
     const step = shiftKey ? STEP_MS_BIG : STEP_MS;
     let next;
     if (key === 'Home') next = limits.min;
@@ -370,19 +410,19 @@
   function seamInfo(index, items_, layout, sampleRate) {
     if (index <= 0 || !layout.spans[index]) return null;
     const span = layout.spans[index];
-    const geo = segGeom(span);
     const seam = layout.seams && layout.seams[index - 1];
-    const t = seam ? seam.t : 0;
-    const joinMs = joinValue(index, items_, layout, sampleRate);
+    const tA = seam ? seam.tA : 0;
+    const tB = seam ? seam.tB : 0;
     return {
       index,
-      atSample: geo.left, // 接缝块起点（body 之前 seamIn 样本）
-      overlapSamples: t,
-      overlapMs: Math.round((t / sampleRate) * 1000),
-      blockSamples: 2 * t,
-      capSamples: geo.width,
-      joinMs,
-      joinSamples: Math.round((joinMs / 1000) * sampleRate),
+      atSample: seam ? seam.at : span.visAt, // 接缝块起点
+      fadeOutSamples: tA, // 前一段的淡出接缝（块前半）
+      fadeInSamples: tB, // 本段的淡入接缝（块后半）
+      blockSamples: tA + tB,
+      blockMs: Math.round(((tA + tB) / sampleRate) * 1000),
+      capSamples: span.visLen,
+      joinInMs: joinValue('joinInMs', index, items_, layout, sampleRate),
+      joinOutMs: joinValue('joinOutMs', index - 1, items_, layout, sampleRate),
       fromId: items_[index - 1].id,
       toId: items_[index].id,
       sampleRate,
@@ -514,6 +554,7 @@
     function buildField(field, unitText) {
       const spec = FIELDS[field];
       const row = el(doc, 'div', 'mv-field');
+      row.setAttribute('data-mv-row', field);
       const name = el(doc, 'span', 'mv-field-name', T(spec.labelKey));
       name.title = T(spec.labelKey);
       const input = el(doc, 'input', 'mv-input');
@@ -528,12 +569,12 @@
       let noJoin = null;
       if (spec.kind === 'ms') {
         // 时长类字段可用毫秒 / 格 / 小节输入，存储仍是毫秒
-        if (field === 'joinMs') {
+        if (field === 'joinInMs') {
           noJoin = el(doc, 'span', 'mv-unit', T('mix.noJoin'));
           noJoin.hidden = true;
         }
         unitSel = el(doc, 'select', 'mv-unit mv-unit-sel');
-        unitSel.setAttribute('aria-label', field === 'joinMs' ? T('mix.joinUnitAria') : T('mix.fadeUnitAria'));
+        unitSel.setAttribute('aria-label', isJoinField(field) ? T('mix.joinUnitAria') : T('mix.fadeUnitAria'));
         const unitLabels = [['ms', T('mix.unitMs')], ['cell', T('mix.unitCell')], ['bar', T('mix.unitBar')]];
         for (const pair of unitLabels) {
           const opt = el(doc, 'option', '', pair[1]);
@@ -561,12 +602,12 @@
         row.appendChild(curveBtn);
       }
       let follow = null;
-      if (field === 'joinMs') {
+      if (isJoinField(field)) {
         follow = el(doc, 'button', 'mv-inherit', T('mix.joinFollow'));
         follow.type = 'button';
         follow.setAttribute('aria-label', T('mix.joinFollowAria'));
         follow.hidden = true;
-        follow.addEventListener('click', () => resetJoin(selectedIndex));
+        follow.addEventListener('click', () => resetJoin(field, selectedIndex));
         row.appendChild(follow);
       }
       fieldsEl.appendChild(row);
@@ -591,7 +632,8 @@
     buildField('highDb', 'dB');
     buildField('fadeInMs', msUnit);
     buildField('fadeOutMs', msUnit);
-    buildField('joinMs', msUnit);
+    buildField('joinInMs', msUnit);
+    buildField('joinOutMs', msUnit);
 
     // 接缝策略：auto 按重合度自适应，equal 强制等幅，power 强制等功率
     const modeRow = el(doc, 'div', 'mv-field mv-mode-row');
@@ -683,10 +725,6 @@
       updateInspector();
     }
 
-    function setJoinUnit(unit) {
-      setUnit('joinMs', unit);
-    }
-
     function displayValue(field) {
       const value = fieldValue(field, selectedIndex, items, layout, sampleRate);
       if (FIELDS[field] && FIELDS[field].kind === 'ms') {
@@ -722,14 +760,14 @@
         ref.ho.style.right = pctStr;
         handle = ref.ho;
         tip = ref.hoTip;
-      } else if (field === 'joinMs') {
-        handle = ref.hj;
-        tip = ref.hjTip;
-        // 接缝把手位于接缝块起点（body 之前 2·seamIn 样本的左缘 = 段首）
-        if (handle) {
-          const jpct = geo.width > 0 ? clamp((geo.seamIn / geo.width) * 100, 0, 100) : 0;
-          handle.style.left = jpct.toFixed(3) + '%';
-        }
+      } else if (field === 'joinInMs') {
+        handle = ref.hjIn;
+        tip = ref.hjInTip;
+        if (handle) handle.style.left = '0%';
+      } else if (field === 'joinOutMs') {
+        handle = ref.hjOut;
+        tip = ref.hjOutTip;
+        if (handle) handle.style.right = '0%';
       }
       if (!handle) return;
       handle.setAttribute('aria-valuemin', String(limits.min));
@@ -758,6 +796,21 @@
       const geo = segGeom(span);
       ref.seg.style.left = percentOf(geo.left, layout.totalSamples) + '%';
       ref.seg.style.width = percentOf(geo.width, layout.totalSamples) + '%';
+      // 极短段按百分比会缩到 1~2px 无法点选：保底 6px 竖条，用斜纹表示被压缩
+      const lanePx = Number(lane.clientWidth) || 0;
+      if (lanePx > 0 && layout.totalSamples > 0) {
+        const wantPx = (geo.width / layout.totalSamples) * lanePx;
+        if (wantPx < MIN_SEG_PX) {
+          const leftPx = Math.min((geo.left / layout.totalSamples) * lanePx, Math.max(0, lanePx - MIN_SEG_PX));
+          ref.seg.style.left = leftPx.toFixed(2) + 'px';
+          ref.seg.style.width = MIN_SEG_PX + 'px';
+          ref.seg.classList.add('is-thin');
+          ref.seg.title = T('mix.thinTitle', { dur: (geo.width / sampleRate).toFixed(2) });
+        } else {
+          ref.seg.classList.remove('is-thin');
+          ref.seg.removeAttribute('title');
+        }
+      }
       ref.seg.classList.toggle('is-selected', index === selectedIndex);
       ref.seg.classList.toggle('is-silent', !!item.silent);
       ref.letter.textContent = letterOf(index);
@@ -787,10 +840,15 @@
         paintHandle(index, 'fadeOutMs', item.fadeOutMs);
         setHandleDisabled(ref.ho, !!item.silent || limitsFor('fadeOutMs', index, layout, sampleRate).max <= 0);
       }
-      if (ref.hj) {
-        ref.hj.setAttribute('aria-label', T('mix.handleJoin', { name: segName(index) }));
-        paintHandle(index, 'joinMs', joinValue(index, items, layout, sampleRate));
-        setHandleDisabled(ref.hj, limitsFor('joinMs', index, layout, sampleRate).max <= 0);
+      if (ref.hjIn) {
+        ref.hjIn.setAttribute('aria-label', T('mix.handleJoinIn', { name: segName(index) }));
+        paintHandle(index, 'joinInMs', joinValue('joinInMs', index, items, layout, sampleRate));
+        setHandleDisabled(ref.hjIn, limitsFor('joinInMs', index, layout, sampleRate).max <= 0);
+      }
+      if (ref.hjOut) {
+        ref.hjOut.setAttribute('aria-label', T('mix.handleJoinOut', { name: segName(index) }));
+        paintHandle(index, 'joinOutMs', joinValue('joinOutMs', index, items, layout, sampleRate));
+        setHandleDisabled(ref.hjOut, limitsFor('joinOutMs', index, layout, sampleRate).max <= 0);
       }
     }
 
@@ -810,7 +868,8 @@
           : focus.role === 'jump' ? ref.chip
             : focus.role === 'fade-in' ? ref.hi
               : focus.role === 'fade-out' ? ref.ho
-                : ref.hj;
+                : focus.role === 'join-in' ? ref.hjIn
+                  : ref.hjOut;
         if (target && typeof target.focus === 'function') target.focus();
         return;
       }
@@ -861,17 +920,23 @@
       }
       seg.appendChild(hi.handle);
       seg.appendChild(ho.handle);
-      let hj = { handle: null, tip: null };
+      let hjIn = { handle: null, tip: null };
       if (index > 0) {
-        hj = makeHandle(index, 'joinMs', 'join', 'mv-hj');
-        seg.appendChild(hj.handle);
+        hjIn = makeHandle(index, 'joinInMs', 'join-in', 'mv-hji');
+        seg.appendChild(hjIn.handle);
+      }
+      let hjOut = { handle: null, tip: null };
+      if (index < items.length - 1) {
+        hjOut = makeHandle(index, 'joinOutMs', 'join-out', 'mv-hjo');
+        seg.appendChild(hjOut.handle);
       }
       lane.appendChild(seg);
       return {
         index, seg, btn, letter, name, dur, fadeIn, fadeOut,
         hi: hi.handle, hiTip: hi.tip,
         ho: ho.handle, hoTip: ho.tip,
-        hj: hj.handle, hjTip: hj.tip,
+        hjIn: hjIn.handle, hjInTip: hjIn.tip,
+        hjOut: hjOut.handle, hjOutTip: hjOut.tip,
       };
     }
 
@@ -945,27 +1010,31 @@
       durEl.textContent = T('mix.seconds', { sec: ((span.len / sampleRate)).toFixed(1) });
       neighborsEl.textContent = neighborsText(selectedIndex);
 
-      for (const field of ['gainDb', 'lowDb', 'highDb', 'fadeInMs', 'fadeOutMs', 'joinMs']) {
+      for (const field of ['gainDb', 'lowDb', 'highDb', 'fadeInMs', 'fadeOutMs', 'joinInMs', 'joinOutMs']) {
         const ref = fieldRefs[field];
         const limits = limitsFor(field, selectedIndex, layout, sampleRate);
         ref.input.min = String(limits.min);
         ref.input.max = String(limits.max);
         const value = fieldValue(field, selectedIndex, items, layout, sampleRate);
+        const isMsField = FIELDS[field].kind === 'ms';
+        const joinField = isJoinField(field);
+        // 首段没有淡入接缝（与前一段），末段没有淡出接缝（与后一段）
+        const absent = (field === 'joinInMs' && selectedIndex === 0)
+          || (field === 'joinOutMs' && selectedIndex === items.length - 1);
         // 换段时即使输入框仍有焦点也必须刷新，否则旧值会被提交到新段。
         if (active !== ref.input || ref.boundId !== String(item.id)) {
-          ref.input.value = field === 'joinMs' ? displayValue(field) : displayFieldValue(field, value);
+          ref.input.value = isMsField ? displayValue(field) : displayFieldValue(field, value);
         }
         ref.boundId = String(item.id);
-        const disabled = field === 'joinMs'
-          ? selectedIndex === 0
-          : !!item.silent;
+        const disabled = absent || (!!item.silent && !joinField);
         ref.input.disabled = disabled;
-        ref.name.textContent = field === 'joinMs'
-          ? (item.joinMs == null ? T('mix.joinInherited') : T('mix.join'))
-          : T(FIELDS[field].labelKey);
-        if (FIELDS[field].kind === 'ms' && ref.unitSel) {
+        const inherited = joinField && !absent && item[field] == null;
+        ref.name.textContent = absent
+          ? T(FIELDS[field].labelKey) + ' · ' + T('mix.joinAbsent')
+          : (inherited ? T(FIELDS[field].labelKey) + ' · ' + T('mix.joinFollowShort') : T(FIELDS[field].labelKey));
+        if (isMsField && ref.unitSel) {
           const unit = unitOf(field, selectedIndex);
-          ref.unitSel.hidden = false;
+          ref.unitSel.hidden = absent;
           ref.unitSel.disabled = disabled;
           ref.unitSel.value = unit;
           ref.input.step = unit === 'ms' ? String(STEP_MS) : '0.001';
@@ -976,17 +1045,15 @@
           ref.curveBtn.title = custom ? T('mix.curveCustom') : T('mix.curveLinear');
           ref.curveBtn.disabled = disabled;
         }
-        if (field === 'joinMs') {
-          if (ref.noJoin) ref.noJoin.hidden = selectedIndex !== 0;
-          modeRow.hidden = selectedIndex === 0;
-          modeSel.disabled = selectedIndex === 0;
+        if (field === 'joinInMs') {
+          if (ref.noJoin) ref.noJoin.hidden = !absent;
+          modeRow.hidden = absent;
+          modeSel.disabled = absent;
           modeSel.value = (items[selectedIndex] && items[selectedIndex].joinMode) || 'auto';
         } else if (ref.unit) {
           ref.unit.textContent = FIELDS[field].kind === 'db' ? 'dB' : msUnit;
         }
-        if (field === 'joinMs' && ref.follow) {
-          ref.follow.hidden = selectedIndex === 0 || item.joinMs == null;
-        }
+        if (joinField && ref.follow) ref.follow.hidden = absent || item[field] == null;
       }
       joinHint.hidden = selectedIndex === 0;
       preview.disabled = selectedIndex === 0 || !onPreviewSeam;
@@ -1063,15 +1130,15 @@
       if (onPatch) onPatch(items[index].id, { [field]: v });
     }
 
-    // 显式恢复「跟随全局」：0 是硬切，null 才表示继承，两者不能混用。
-    function resetJoin(index) {
-      if (destroyed || index <= 0) return;
+    // 显式恢复「跟随」：0 是硬切，null 才表示继承，两者不能混用。
+    function resetJoin(field, index) {
+      if (destroyed || index < 0) return;
       const item = items[index];
-      if (!item || item.joinMs == null) return;
-      item.joinMs = null;
-      paintHandle(index, 'joinMs', joinValue(index, items, layout, sampleRate));
+      if (!item || item[field] == null) return;
+      item[field] = null;
+      paintHandle(index, field, joinValue(field, index, items, layout, sampleRate));
       if (selectedIndex === index) updateInspector();
-      if (onPatch) onPatch(item.id, { joinMs: null });
+      if (onPatch) onPatch(item.id, { [field]: null });
     }
 
     function flashInput(input) {
@@ -1111,7 +1178,7 @@
 
     function onHandleKey(e, index, field) {
       const item = items[index];
-      if (!item || (item.silent && field !== 'joinMs')) return;
+      if (!item || (item.silent && !isJoinField(field))) return;
       if (limitsFor(field, index, layout, sampleRate).max <= 0) return;
       const limits = limitsFor(field, index, layout, sampleRate);
       const current = fieldValue(field, index, items, layout, sampleRate);
@@ -1124,7 +1191,7 @@
 
     function onHandleDown(e, index, field, handle) {
       if (destroyed) return;
-      if (items[index] && items[index].silent && field !== 'joinMs') return;
+      if (items[index] && items[index].silent && !isJoinField(field)) return;
       if (handle.getAttribute('aria-disabled') === 'true') return;
       if (e.button != null && e.button !== 0) return;
       e.preventDefault();

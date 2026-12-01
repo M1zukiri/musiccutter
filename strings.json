@@ -74,7 +74,10 @@
     "fadeToggle": "淡入/淡出",
     "range": "第 {start}–{end} 小节",
     "info": "{count} 段 · 总时长 {total}",
-    "seamTitle": "拼接点 {time}"
+    "seamTitle": "拼接点 {time}",
+    "openInInspector": "在检查器中打开",
+    "playShort": "▶ 播放",
+    "stopShort": "⏹ 停止"
   },
   "autoCut": {
     "title": "自动剪辑方案",
@@ -192,7 +195,8 @@
     "majDoneAudio": "track.mp3 导出完成",
     "noGrid": "请先设置节拍网格",
     "exportedData": "节拍数据导出完成：{name}",
-    "autoCutAnalyzeFailed": "自动剪辑分析失败：{msg}"
+    "autoCutAnalyzeFailed": "自动剪辑分析失败：{msg}",
+    "inspectorOpened": "已在成片检查器中打开该片段"
   },
   "metronome": {
     "aria": "节拍器设置",
@@ -385,8 +389,6 @@
     "peak": "目标峰值",
     "normLufs": "响度归一化（LUFS）",
     "lufsOff": "关闭",
-    "crossfadeInherit": "交叉淡化（继承工作台） ",
-    "crossfadeUnit": "ms · 在高级设置中调整",
     "fadeIn": "淡入",
     "fadeOut": "淡出",
     "fileName": "文件名",
@@ -475,17 +477,14 @@
     "status": "片段 {letter} {name} · 成片 {from} — {to}",
     "inspector": "选段",
     "jumpLabel": "极短片段，点击编号选中",
-    "join": "接缝",
-    "joinInherited": "接缝（跟随全局）",
     "joinFollow": "跟随全局",
-    "joinFollowAria": "接缝跟随全局交叉淡化",
-    "joinHint": "接缝属于进入本段的边界；0 ms 为硬切，首段无接缝。",
-    "noJoin": "首段无接缝",
+    "joinFollowAria": "接缝恢复跟随相邻段",
+    "joinHint": "淡入接缝连接前一段，淡出接缝连接后一段；各自 0 ms 为硬切，首段无淡入、末段无淡出。",
+    "noJoin": "首段无淡入接缝",
     "previewSeam": "试听接缝",
     "previewSeamAria": "试听 {from} 与 {to} 之间的接缝",
     "handleFadeIn": "{name} 淡入时长",
     "handleFadeOut": "{name} 淡出时长",
-    "handleJoin": "{name} 接缝时长",
     "msUnit": "ms",
     "unitMs": "ms",
     "unitCell": "格",
@@ -516,7 +515,17 @@
     "curve": "曲线",
     "curveAria": "编辑响度曲线",
     "curveCustom": "自定义响度曲线（点击编辑）",
-    "curveLinear": "线性斜坡（点击编辑）"
+    "curveLinear": "线性斜坡（点击编辑）",
+    "joinIn": "淡入接缝",
+    "joinOut": "淡出接缝",
+    "joinAbsent": "无",
+    "joinFollowShort": "跟随",
+    "handleJoinIn": "{name} 的淡入接缝",
+    "handleJoinOut": "{name} 的淡出接缝",
+    "groupLevel": "电平",
+    "groupFade": "淡化",
+    "groupJoin": "接缝",
+    "thinTitle": "{dur} s（已压缩显示，点击选中）"
   },
   "fadeCurve": {
     "titleIn": "淡入曲线",

@@ -225,7 +225,11 @@
       lowDb: Number(item.lowDb) || 0,
       highDb: Number(item.highDb) || 0,
     };
-    const join = item.joinMs == null ? undefined : Math.max(0, Math.round((item.joinMs / 1000) * sampleRate));
+    // 接缝按两侧分开：joinIn = 本段与前一段的接缝（淡入接缝）、joinOut = 与后一段的接缝（淡出接缝）。
+    // 旧数据只有 joinMs（语义是「进入该段的接缝」），回退给 joinIn 保持读到的听感不变。
+    const toSamples = (ms) => (ms == null ? undefined : Math.max(0, Math.round((ms / 1000) * sampleRate)));
+    const joinIn = toSamples(item.joinInMs != null ? item.joinInMs : item.joinMs);
+    const joinOut = toSamples(item.joinOutMs);
     if (item.silent) {
       const n = Math.max(0, Math.round(item.durationSec * sampleRate));
       return {
@@ -239,7 +243,8 @@
         gainDb: dsp.gainDb,
         lowDb: dsp.lowDb,
         highDb: dsp.highDb,
-        joinSamples: join,
+        joinInSamples: joinIn,
+        joinOutSamples: joinOut,
         joinMode: item.joinMode || undefined,
       };
     }
@@ -253,7 +258,8 @@
       gainDb: dsp.gainDb,
       lowDb: dsp.lowDb,
       highDb: dsp.highDb,
-      joinSamples: join,
+      joinInSamples: joinIn,
+      joinOutSamples: joinOut,
       joinMode: item.joinMode || undefined,
     };
   }

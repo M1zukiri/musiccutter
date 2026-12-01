@@ -72,7 +72,7 @@
       seq.syncItemTimes(next, grid());
       if (opts.onChange && Number.isFinite(next.startTime) && Number.isFinite(next.endTime) && next.endTime <= next.startTime) {
         flash(fields[edge + 'Cell']);
-        return refresh();
+        if (opts.onReject) opts.onReject(); return refresh();
       }
       item = next;
       refresh();
@@ -82,13 +82,13 @@
       if (mode === 'time') {
         const next = { ...item, [edge + 'Mode']: 'time' };
         const t = fields[edge + 'Time'].valueAsNumber;
-        if (!Number.isFinite(t)) { flash(fields[edge + 'Time']); return refresh(); }
+        if (!Number.isFinite(t)) { flash(fields[edge + 'Time']); if (opts.onReject) opts.onReject(); return refresh(); }
         next[edge + 'Time'] = t;
         next.mode = next.startMode === next.endMode ? next.startMode : 'mixed';
         seq.syncItemTimes(next, grid());
         if (opts.onChange && Number.isFinite(next.startTime) && Number.isFinite(next.endTime) && next.endTime <= next.startTime) {
           flash(fields[edge + 'Time']);
-          return refresh();
+          if (opts.onReject) opts.onReject(); return refresh();
         }
         item = next;
         refresh();
@@ -101,7 +101,7 @@
       if (!g) {
         if (!Number.isInteger(bar) || bar < 1 || !Number.isInteger(cell) || cell < 1) {
           flash(fields[edge + (Number.isInteger(bar) && bar >= 1 ? 'Cell' : 'Bar')]);
-          return refresh();
+          if (opts.onReject) opts.onReject(); return refresh();
         }
         return commitBars(edge, bar, cell);
       }
@@ -113,7 +113,7 @@
       const g = grid();
       if (!g) { flash(fields[edge + 'Cell']); return; }
       const next = cells.stepBarCell(item[edge + 'Bar'], item[edge + 'Cell'], delta, context(g));
-      if (next.clamped) { flash(fields[edge + 'Bar']); refresh(); return; }
+      if (next.clamped) { flash(fields[edge + 'Bar']); if (opts.onReject) opts.onReject(); refresh(); return; }
       fields[edge + 'Bar'].value = next.bar;
       fields[edge + 'Cell'].value = next.cell;
       commitBars(edge, next.bar, next.cell);

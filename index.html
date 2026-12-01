@@ -938,6 +938,7 @@
   30%, 70% { border-color: var(--danger); box-shadow: 0 0 0 2px var(--danger); }
 }
   .seq-edges { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .seq-edges .draft { color: var(--text-tertiary); font-style: italic; }
   .edge-label { font-size: 10.5px; color: var(--text-tertiary); }
   .manual-form { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px dashed var(--border-muted); border-radius: var(--radius-md); background: var(--surface-raised); flex-wrap: wrap; }
   .manual-form[hidden] { display: none; }
@@ -987,10 +988,17 @@
     border-radius: var(--radius-sm);
   }
   .seq-progress[hidden] { display: none; }
+  .seq-progress-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .seq-progress-foot .seq-progress-time { margin-left: auto; }
   .seq-progress-track {
     position: relative;
-    flex: 1;
-    height: 14px;
+    flex: none;
+    height: 22px;
     background-color: var(--bg-app);
     border: 1px solid var(--tape-line);
     border-radius: var(--radius-sm);
@@ -1030,9 +1038,9 @@
   .seq-progress-knob {
     position: absolute;
     top: 50%;
-    width: 4px; height: 18px;
-    margin-left: -2px;
-    margin-top: -9px;
+    width: 6px; height: 22px;
+    margin-left: -3px;
+    margin-top: -11px;
     border-radius: 0;
     background: var(--danger);
     box-shadow: 0 0 0 1px var(--bg-app);
@@ -1432,7 +1440,11 @@
         <div class="seq-progress-knob" id="seqProgressKnob"></div>
         <div id="seqProgressTip" class="seq-progress-tip" hidden></div>
       </div>
-      <span class="seq-progress-time" id="seqProgressTime">0:00.0 / 0:00.0</span>
+      <div class="seq-progress-foot">
+        <button id="seqPlayInline" class="btn btn-mini" disabled data-i18n="seq.playShort">▶ 播放</button>
+        <button id="seqStopInline" class="btn btn-mini" disabled data-i18n="seq.stopShort">⏹ 停止</button>
+        <span class="seq-progress-time" id="seqProgressTime">0:00.0 / 0:00.0</span>
+      </div>
     </div>
     <div id="manualForm" class="manual-form" hidden>
       <span class="edge-label" data-i18n="seq.edgeStart">起</span><span id="maRange"></span>

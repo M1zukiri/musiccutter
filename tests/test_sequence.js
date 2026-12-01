@@ -235,7 +235,7 @@ test('padBarDuration: 补充空小节取网格首段时长，无网格回退默�
   assert.equal(S.padBarDuration([], 3.5), 3.5);
 });
 
-test('itemToPart: 片段增益/双架 EQ/接缝随段进入 parts（样本取整）', () => {
+test('itemToPart: 片段增益/双架 EQ/两侧接缝随段进入 parts（样本取整）', () => {
   const p = S.itemToPart({
     startTime: 1.234,
     endTime: 3.456,
@@ -244,7 +244,8 @@ test('itemToPart: 片段增益/双架 EQ/接缝随段进入 parts（样本取整
     gainDb: 3.5,
     lowDb: -2,
     highDb: 4,
-    joinMs: 30,
+    joinInMs: 30,
+    joinOutMs: 45,
   }, 22050);
   assert.equal(p.start, Math.round(1.234 * 22050));
   assert.equal(p.end, Math.round(3.456 * 22050));
@@ -253,21 +254,29 @@ test('itemToPart: 片段增益/双架 EQ/接缝随段进入 parts（样本取整
   assert.equal(p.gainDb, 3.5);
   assert.equal(p.lowDb, -2);
   assert.equal(p.highDb, 4);
-  assert.equal(p.joinSamples, Math.round(0.03 * 22050));
+  assert.equal(p.joinInSamples, Math.round(0.03 * 22050));
+  assert.equal(p.joinOutSamples, Math.round(0.045 * 22050));
 
-  const inherited = S.itemToPart({ startTime: 0, endTime: 2, joinMs: null }, 1000);
-  assert.equal(inherited.joinSamples, undefined, 'null 接缝交给布局继承全局');
+  // 只给旧的 joinMs 时按进入该段的接缝处理（两侧等长）
+  const legacy = S.itemToPart({ startTime: 0, endTime: 2, joinMs: 20 }, 1000);
+  assert.equal(legacy.joinInSamples, 20);
+  assert.equal(legacy.joinOutSamples, undefined);
+
+  const inherited = S.itemToPart({ startTime: 0, endTime: 2, joinInMs: null, joinOutMs: null }, 1000);
+  assert.equal(inherited.joinInSamples, undefined, 'null 接缝交给布局继承');
+  assert.equal(inherited.joinOutSamples, undefined);
   assert.equal(inherited.gainDb, 0);
   assert.equal(inherited.lowDb, 0);
   assert.equal(inherited.highDb, 0);
 });
 
 test('itemToPart: 静音段也携带接缝与 DSP（0 时长仍有合法样本区间）', () => {
-  const p = S.itemToPart({ silent: true, durationSec: 1.5, gainDb: 0, joinMs: 0 }, 1000);
+  const p = S.itemToPart({ silent: true, durationSec: 1.5, gainDb: 0, joinInMs: 0, joinOutMs: 0 }, 1000);
   assert.equal(p.silent, true);
   assert.equal(p.start, 0);
   assert.equal(p.end, 1500);
-  assert.equal(p.joinSamples, 0);
+  assert.equal(p.joinInSamples, 0);
+  assert.equal(p.joinOutSamples, 0);
 });
 
 test('validItems: 非首位反向段被剔除，正常段保序保留', () => {
