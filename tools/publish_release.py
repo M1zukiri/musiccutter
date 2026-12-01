@@ -11,7 +11,8 @@ import sys
 import urllib.request
 
 REPO = "M1zukiri/tempokiri"
-GIT_DIR = r"***REMOVED***\Desktop\个人\tempokiri\tempokiri"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GIT_DIR = ROOT
 CLAUDE = os.path.join(GIT_DIR, "CLAUDE.md")
 DIST = os.path.join(GIT_DIR, "dist", "tempokiri-workstation.html")
 
