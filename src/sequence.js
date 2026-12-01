@@ -71,7 +71,8 @@
   function barCellToTime(grid, barNumber, cell) {
     const edges = edgesOf(grid, grid && grid.bars && grid.bars.find(b => b.barNumber === barNumber));
     if (!edges || !Number.isFinite(cell)) return null;
-    const c = Math.min(edges.length - 1, Math.max(1, Math.round(cell)));
+    const c = Math.round(cell);
+    if (c < 1 || c > edges.length - 1) return null;
     return [edges[c - 1], edges[c]];
   }
 

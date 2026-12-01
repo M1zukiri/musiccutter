@@ -87,13 +87,17 @@
     '.mv-fade{position:absolute;bottom:0;height:10px;pointer-events:none;opacity:.55}',
     '.mv-fade-in{left:0;background:linear-gradient(90deg,var(--mv-accent),transparent)}',
     '.mv-fade-out{right:0;background:linear-gradient(270deg,var(--mv-accent),transparent)}',
-    '.mv-handle{position:absolute;width:12px;height:12px;background:var(--mv-accent);',
+    '.mv-handle{position:absolute;width:14px;height:14px;background:var(--mv-accent);',
     'border-radius:2px;cursor:ew-resize;z-index:4;touch-action:none;pointer-events:auto;',
-    'box-shadow:0 0 0 1px var(--mv-paper)}',
+    'box-shadow:0 0 0 1px var(--mv-paper);display:grid;place-items:center;',
+    'color:var(--mv-on-accent);font:9px/1 Consolas,monospace}',
+    '.mv-hi::before{content:"▸"}',
+    '.mv-ho::before{content:"◂"}',
+    '.mv-hj::before{content:"⊥"}',
     '.mv-handle[aria-disabled="true"]{opacity:.4;cursor:default;pointer-events:none}',
     '.mv-hi{left:0;bottom:0;transform:translateX(-50%)}',
     '.mv-ho{right:0;bottom:14px;transform:translateX(50%)}',
-    '.mv-hj{left:0;top:1px;transform:translateX(-50%);width:10px;height:12px;border-radius:0 0 3px 3px}',
+    '.mv-hj{left:0;top:1px;transform:translateX(-50%);width:12px;height:14px;border-radius:0 0 3px 3px}',
     '.mv-tip{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);padding:1px 5px;',
     'border:1px solid var(--mv-line);background:var(--mv-panel);font:11px Consolas,monospace;',
     'white-space:nowrap;opacity:0;pointer-events:none;z-index:6}',
@@ -118,20 +122,23 @@
     '.mv-insp-letter{color:var(--mv-fg)}',
     '.mv-note{color:var(--mv-mute);font-size:11px}',
     '.mv-status{margin:0;font-size:11px;color:var(--mv-mute)}',
-    '.mv-map{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));',
-    'gap:2px 14px;margin:0}',
+    '.mv-map{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));',
+    'gap:6px 8px;margin:0}',
     '.mv-map div{display:flex;align-items:baseline;justify-content:space-between;gap:8px;',
-    'border-bottom:1px dotted var(--mv-line);padding:1px 0}',
+    'border:1px solid var(--mv-line);border-radius:2px;padding:1px 6px;background:var(--mv-paper)}',
     '.mv-map dt{color:var(--mv-mute);font-size:12px}',
     '.mv-map dd{margin:0;font:12px Consolas,monospace;text-align:right;font-variant-numeric:tabular-nums}',
-    '.mv-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:4px 12px}',
+    '.mv-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(176px,1fr));gap:6px 8px}',
     '@media (max-width:480px){.mv-fields{grid-template-columns:1fr}}',
-    '.mv-field{display:flex;align-items:center;gap:4px;min-width:0}',
+    '.mv-field{display:flex;align-items:center;gap:4px;min-width:0;',
+    'border:1px solid var(--mv-line);border-radius:2px;padding:2px 6px;background:var(--mv-paper)}',
     '.mv-field-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mv-mute);font-size:12px;white-space:nowrap}',
     '.mv-input{flex:0 0 auto;width:62px;background:transparent;border:1px solid var(--mv-line);color:inherit;',
     'font:12px Consolas,monospace;padding:1px 4px;border-radius:2px;text-align:right;',
     'font-variant-numeric:tabular-nums}',
     '.mv-input:disabled{opacity:.45}',
+    '.mv-input.mv-invalid{animation:mixInvalid 460ms ease-out}',
+    '@keyframes mixInvalid{30%,70%{border-color:var(--danger);box-shadow:0 0 0 2px var(--danger)}}',
     '.mv-unit{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mv-mute);font-size:11px}',
     '.mv-inherit{flex:0 0 auto;padding:1px 5px;border:1px solid var(--mv-line);border-radius:2px;',
     'background:transparent;color:var(--mv-mute);font-size:11px;font-family:inherit;cursor:pointer}',
@@ -438,6 +445,7 @@
     function mapRow(labelKey) {
       const row = el(doc, 'div', 'mv-map-row');
       const dt = el(doc, 'dt', 'mv-map-key', T(labelKey));
+      dt.title = T(labelKey);
       const dd = el(doc, 'dd', 'mv-map-value');
       row.appendChild(dt);
       row.appendChild(dd);
@@ -457,6 +465,7 @@
       const spec = FIELDS[field];
       const row = el(doc, 'div', 'mv-field');
       const name = el(doc, 'span', 'mv-field-name', T(spec.labelKey));
+      name.title = T(spec.labelKey);
       const input = el(doc, 'input', 'mv-input');
       input.type = 'number';
       input.step = String(spec.step);
@@ -894,6 +903,13 @@
       if (onPatch) onPatch(item.id, { joinMs: null });
     }
 
+    function flashInput(input) {
+      input.classList.remove('mv-invalid');
+      void input.offsetWidth;
+      input.classList.add('mv-invalid');
+      setTimeout(() => input.classList.remove('mv-invalid'), 460);
+    }
+
     function commitInput(field) {
       const ref = fieldRefs[field];
       if (!ref || selectedIndex < 0) return;
@@ -902,9 +918,11 @@
       const next = Number.isFinite(parsed) ? clampField(field, parsed, limits) : null;
       if (next == null) {
         ref.input.value = displayValue(field);
+        flashInput(ref.input);
         return;
       }
       ref.input.value = displayFieldValue(field, next);
+      if (Math.abs(next - parsed) > 1e-9) flashInput(ref.input);
       commit(field, selectedIndex, next);
     }
 

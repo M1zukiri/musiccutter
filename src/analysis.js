@@ -40,6 +40,9 @@
   const OCTAVE_GUARD_BPM = 120;
   const OCTAVE_CAP = 300;      // 提升目标上限 = modal.js 的 BPM 校验域顶
 
+  // 每小节格数上限：格边界与拍线都按分辨率展开，超大值会让主线程长时间空转
+  const MAX_GRID_RESOLUTION = 4096;
+
   // —— BPM 整洁化（1.22.0 批注 a2）——
   // 识别结果常带 0.x 小数（160 的曲子给出 159.9；八度提升还会把误差乘 2）。
   // 不做一刀切取整（真 159.5 的曲子会被拉走），而是以**网格拟合代价**为门槛：
@@ -507,7 +510,8 @@
       // 网格分辨率：每小节线数（默认 = 拍号分子，即每拍一条线）
       const resolution = seg.resolution || seg.subdivision * (seg.beatsPerBar || 4) || beatsPerBar;
       const segDur = musicTime.segmentSeconds(seg);
-      if (!Number.isFinite(barDur) || !Number.isFinite(segDur) || !Number.isInteger(resolution) || resolution <= 0) {
+      if (!Number.isFinite(barDur) || !Number.isFinite(segDur) || !Number.isInteger(resolution)
+        || resolution <= 0 || resolution > MAX_GRID_RESOLUTION) {
         throw new Error('buildGrid: 第 ' + (i + 1) + ' 段需指定有效的拍号、分辨率与段长');
       }
       const start = t, end = t + segDur;

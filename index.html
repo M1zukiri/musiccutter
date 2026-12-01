@@ -445,7 +445,6 @@
     background: var(--tape-line-strong);
   }
   .rail-tick.is-seam { color: var(--accent); }
-  .mix-ruler .rail-ticks { margin: 0 10px; }
   .wave-ruler {
     position: absolute;
     left: 0; right: 0; bottom: 0;
@@ -640,6 +639,11 @@
     padding: 1px 2px;
   }
   .q-val:hover { background: var(--surface-overlay); }
+.q-val.q-invalid { animation: qInvalid 460ms ease-out; }
+@keyframes qInvalid {
+  0%, 100% { color: inherit; }
+  30%, 70% { color: var(--danger); }
+}
   .q-btns { display: flex; gap: 2px; }
   .q-btns .btn-mini {
     background: transparent;
@@ -808,18 +812,6 @@
   #seqInfo { color: var(--text-secondary); font-weight: 400; margin-left: 2px; font-size: 10.5px; text-transform: none; letter-spacing: 0.2px; }
   .seq-toolbar { margin-bottom: 8px; }
   .seq-list { display: flex; flex-direction: column; gap: 3px; }
-  /* 成片尺：PR03 只提供刻度壳与挂载点，PR04/05 在此绘制成片尺 */
-  .mix-ruler {
-    height: 16px;
-    margin: 1px 0 0;
-    background: var(--tape-paper);
-  }
-  .mix-ruler .rail-axis {
-    flex-basis: 16px; width: 16px;
-    background: var(--accent);
-    color: var(--accent-fg);
-    font-size: 9px;
-  }
   #mixEditor { display: flex; flex-direction: column; gap: 4px; }
   #mixEditor:empty, #mixEditor[hidden] { display: none; }
 
@@ -934,6 +926,17 @@
   .range-input .ri-row input[type="radio"] { accent-color: var(--accent); margin: 0; }
   .range-input input[type="number"] { width: 52px; padding: 2px 4px; font-size: 11.5px; border: 1px solid var(--border-muted); border-radius: var(--radius-sm); background: var(--input-bg); color: var(--text-primary); }
   .range-input input[type="number"]:focus { outline: none; border-color: var(--accent); }
+.range-input input[type="number"]::-webkit-outer-spin-button,
+.range-input input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.range-input input[type="number"] { -moz-appearance: textfield; }
+.range-input .ri-step { display: inline-flex; flex-direction: column; gap: 0; margin-left: 1px; vertical-align: middle; }
+.range-input .ri-step-btn { width: 15px; height: 9px; padding: 0; font-size: 7px; line-height: 7px; border: 1px solid var(--border-subtle); background: var(--input-bg); color: var(--text-tertiary); cursor: pointer; border-radius: 1px; }
+.range-input .ri-step-btn:hover { color: var(--accent); border-color: var(--accent); }
+.range-input input[type="number"].ri-invalid { animation: riInvalid 460ms ease-out; }
+@keyframes riInvalid {
+  0%, 100% { border-color: var(--border-muted); box-shadow: 0 0 0 0 transparent; }
+  30%, 70% { border-color: var(--danger); box-shadow: 0 0 0 2px var(--danger); }
+}
   .seq-edges { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .edge-label { font-size: 10.5px; color: var(--text-tertiary); }
   .manual-form { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px dashed var(--border-muted); border-radius: var(--radius-md); background: var(--surface-raised); flex-wrap: wrap; }
@@ -970,12 +973,15 @@
   }
   .empty::before { content: 'ℹ'; color: var(--accent); font-size: 13px; }
 
-  /* 拼接序列进度条：细轨道 · 金黄 seam · 玫红播放头 */
+  /* 拼接序列进度条：细轨道 · 金黄 seam · 玫红播放头
+     左右内边距与成片尺泳道对齐（mixview 边框 1 + 内边距 10 + 泳道外边距 10），
+     使同一接缝在两条上处于同一横坐标；时间读数另起一行，不占轨道宽度。 */
   .seq-progress {
     display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 8px 10px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 8px 20px;
     background: var(--tape-paper);
     border: 1px solid var(--tape-edge);
     border-radius: var(--radius-sm);
@@ -1050,11 +1056,11 @@
   }
   .seq-progress-tip[hidden] { display: none; }
   .seq-progress-time {
+    align-self: flex-end;
     font-size: 11px;
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-    min-width: 110px;
     text-align: right;
   }
 
@@ -1296,8 +1302,7 @@
     #waveHint { max-width: calc(100% - 32px); padding: 6px 10px; }
     .seq-card { padding: 6px 10px 6px 12px; gap: 6px; }
     .seq-detail { padding-left: 24px; gap: 8px; }
-    .seq-progress { gap: 8px; padding: 6px 8px; }
-    .seq-progress-time { min-width: 88px; }
+    .seq-progress { gap: 4px; padding: 6px 20px; }
   }
   /* 超窄屏（≤400px）：只收窄控件，不压字号 */
   @media (max-width: 400px) {
@@ -1377,6 +1382,7 @@
         <span class="q-group">
           <span class="q-label" data-i18n="quick.offset">偏移</span>
           <span class="q-btns q-neg">
+            <button class="btn btn-mini" data-q="offset" data-bars="-1" data-i18n="quick.offsetBarMinus">-1 小节</button>
             <button class="btn btn-mini" data-q="offset" data-d="-1">-1</button>
             <button class="btn btn-mini" data-q="offset" data-d="-0.1">-0.1</button>
             <button class="btn btn-mini" data-q="offset" data-d="-0.01">-0.01</button>
@@ -1386,6 +1392,7 @@
             <button class="btn btn-mini" data-q="offset" data-d="0.01">+0.01</button>
             <button class="btn btn-mini" data-q="offset" data-d="0.1">+0.1</button>
             <button class="btn btn-mini" data-q="offset" data-d="1">+1</button>
+            <button class="btn btn-mini" data-q="offset" data-bars="1" data-i18n="quick.offsetBarPlus">+1 小节</button>
           </span>
         </span>
       </div>
@@ -1411,8 +1418,6 @@
       <button id="btnSilentAdd" class="btn" data-i18n="seq.addSilent">＋ 添加静音段</button>
       <button id="btnManualAdd" class="btn" data-i18n="seq.manualAdd">手动添加</button>
     </div>
-    <!-- 成片尺：PR04/05 的挂载点（#mixEditor）紧跟在刻度壳之后 -->
-    <div class="ruler-rail mix-ruler" aria-hidden="true"><span class="rail-axis">M</span><span class="rail-ticks"></span></div>
     <div id="mixEditor"></div>
     <!-- 拼接序列进度条：播放进度控制；每个拼接点（段边界）以特殊标记注明 -->
     <div id="seqProgress" class="seq-progress" hidden>
@@ -1495,6 +1500,7 @@
   <script src="src/autoCut.js"></script>
   <script src="src/tapTempo.js"></script>
   <script src="src/sequence.js"></script>
+  <script src="src/cellStep.js"></script>
   <script src="src/unitInput.js"></script>
   <script src="src/rangeInput.js"></script>
   <script src="src/store.js"></script>

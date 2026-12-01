@@ -82,7 +82,6 @@
   const seqProgressTime = $('seqProgressTime');
   const seqProgressTip = $('seqProgressTip');
   const sourceRulerTicks = document.querySelector('#sourceRuler .rail-ticks');
-  const mixRulerTicks = document.querySelector('.mix-ruler .rail-ticks');
   const mixEditorHost = $('mixEditor');
 
   // UMD 模块将导出铺平到 MC 命名空间（MC.analyze、MC.encodeWav 等）
@@ -428,32 +427,6 @@
     sourceRulerTicks.appendChild(frag);
   }
 
-  /** 成片尺：按布局 spans 的样本边界落刻度（段起点 + 总长），接缝单独标色。 */
-  function renderMixRuler(tl) {
-    if (!mixRulerTicks) return;
-    const w = mixRulerTicks.clientWidth;
-    const model = tl || mixTimeline();
-    const layout = model.layout;
-    if (!w || !layout.spans.length) { mixRulerTicks.textContent = ''; return; }
-    const sr = model.sampleRate;
-    const marks = layout.spans.map((s, i) => ({ sample: s.at, seam: i > 0 }));
-    marks.push({ sample: layout.totalSamples, seam: false, end: true });
-    const frag = document.createDocumentFragment();
-    let lastX = -1e9;
-    for (const mark of marks) {
-      const x = (mark.sample / layout.totalSamples) * w;
-      if (x < -2 || x > w + 2 || (!mark.end && x - lastX < 44)) continue;
-      lastX = x;
-      const tick = document.createElement('span');
-      tick.className = 'rail-tick' + (mark.seam ? ' is-seam' : '');
-      tick.style.left = x + 'px';
-      tick.textContent = ui.fmtTime(mark.sample / sr);
-      frag.appendChild(tick);
-    }
-    mixRulerTicks.textContent = '';
-    mixRulerTicks.appendChild(frag);
-  }
-
   /** 序列项 → 检查器条目（只提供显示与缺省值，时间仍来自 layout）。 */
   function mixInspectorItems(model) {
     return model.entries.map((e) => {
@@ -499,7 +472,6 @@
     } else {
       mixView.setData(model.layout, items, model.sampleRate);
     }
-    renderMixRuler(model);
   }
 
   /** 检查器字段回写（patch 只含被改字段；joinMs:null = 恢复跟随全局）。 */
@@ -623,7 +595,7 @@
     // 交叉淡化属于成片时间轴的一部分：静止改设置也要立即失效并重绘尺/进度/检查器
     if (state.sequence.length) {
       player.resetCache();
-      renderMixRuler(mixTimeline());
+      refreshMixView();
       renderSeqProgress();
       refreshMixView();
       ui.updateSeqInfo(seqInfo, state.sequence, seq, player.getMixDuration());
@@ -981,15 +953,21 @@
     if (saveWsTimer) { clearTimeout(saveWsTimer); saveWsTimer = null; saveWorkspace(); }
   }
   /** 从缓存恢复拼接序列（时间为主；旧缓存无时间时按小节推算）。 */
+  /** 缓存字段取数字：NaN 与 ±Infinity 一律归零，避免非有限值污染总时长与渲染。 */
+  function num0(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+
   function restoreSequence(list) {
     state.sequence = [];
     if (!Array.isArray(list)) return;
     for (const rec of list) {
       let it = null;
       const mixFields = {
-        gainDb: Number(rec.gainDb) || 0,
-        lowDb: Number(rec.lowDb) || 0,
-        highDb: Number(rec.highDb) || 0,
+        gainDb: num0(rec.gainDb),
+        lowDb: num0(rec.lowDb),
+        highDb: num0(rec.highDb),
         joinMs: rec.joinMs == null || !Number.isFinite(Number(rec.joinMs))
           ? null : Math.max(0, Number(rec.joinMs)),
       };
@@ -998,11 +976,14 @@
           id: seq.newId(),
           mode: 'time',
           silent: true,
-          durationSec: Number(rec.durationSec) || 0,
+          durationSec: num0(rec.durationSec),
           unit: (rec.unit === 'bar' || rec.unit === 'beat') ? rec.unit : 'sec',
           qty: rec.qty,
           cells: rec.cells || 0,
-          resolution: rec.resolution || rec.beatsPerBar || 4,
+          resolution: (() => {
+            const res = Number(rec.resolution) || Number(rec.beatsPerBar) || 4;
+            return Number.isFinite(res) && res > 0 ? res : 4;
+          })(),
           bpm: rec.bpm,
           beatsPerBar: rec.beatsPerBar,
           beatUnit: rec.beatUnit,
@@ -1012,8 +993,8 @@
           endCell: null,
           startTime: 0,
           endTime: 0,
-          fadeInMs: rec.fadeInMs || 0,
-          fadeOutMs: rec.fadeOutMs || 0,
+          fadeInMs: num0(rec.fadeInMs),
+          fadeOutMs: num0(rec.fadeOutMs),
           invalid: !!rec.invalid,
         };
       } else if (rec.startMode || rec.endMode || (rec.startTime != null && rec.endTime != null)) {
@@ -1030,8 +1011,8 @@
           endCell: rec.endCell != null ? rec.endCell : null,
           startTime: rec.startTime,
           endTime: rec.endTime,
-          fadeInMs: rec.fadeInMs || 0,
-          fadeOutMs: rec.fadeOutMs || 0,
+          fadeInMs: num0(rec.fadeInMs),
+          fadeOutMs: num0(rec.fadeOutMs),
           invalid: !!rec.invalid,
         };
         seq.syncItemTimes(it, state.grid);
@@ -1090,8 +1071,10 @@
       seq.resyncGridItems(state.sequence, state.grid); // 小节/格定义段随新网格重算派生时间（内容随小节移动）
       hideHint(); // 网格应用后不再显示波形中央的交互提示（避免覆盖波形）
       renderAll();
+      return true;
     } catch (e) {
       status(T('status.bpmApplyFailed', { msg: e.message }), 'error');
+      return false;
     }
   }
 
@@ -1113,6 +1096,12 @@
     qBpmLabel.textContent = seg ? T('quick.bpmSeg', { n: seg.index + 1 }) : T('quick.bpm');
     qBpmVal.textContent = seg && seg.bpm != null ? String(+seg.bpm.toFixed(2)) : '--';
     qOffsetVal.textContent = (state.offset != null ? state.offset : 0).toFixed(3);
+    // 小节步进的时值由第 1 段 BPM/拍号决定，改 BPM 后标题即时刷新
+    const seg0 = state.grid.segments && state.grid.segments[0];
+    const barDur = seg0 && seg0.barDur > 0 ? seg0.barDur : 0;
+    const barHint = barDur ? T('quick.offsetBarHint', { sec: barDur.toFixed(3) }) : '';
+    const barButtons = quickBar.querySelectorAll('[data-bars]');
+    for (const b of barButtons) b.title = barHint;
   }
 
   /** 快捷栏数值「点击直改」：点击数值出现输入框，Enter/blur 提交、Esc 还原（提交走与 ± 微调相同的应用路径）。 */
@@ -1145,9 +1134,19 @@
           // 提交成功：applyGridSettings + updateQuickBar 已刷新文本并移除输入框
         } else {
           span.textContent = old;
+          flashValue(span);
         }
       });
     });
+  }
+
+  /** 数值直改被拒绝时闪一下：否则输入框里的数字会静默跳回，看不出是输入不合法。 */
+  function flashValue(span) {
+    if (!span) return;
+    span.classList.remove('q-invalid');
+    void span.offsetWidth;
+    span.classList.add('q-invalid');
+    setTimeout(() => span.classList.remove('q-invalid'), 460);
   }
 
   /** 点击直改提交：BPM（0.01 精度，40–300 校验）。返回是否已应用。 */
@@ -1155,11 +1154,15 @@
     const seg = currentSegment();
     if (!seg) return false;
     const bpm = Math.round(v * 100) / 100;
-    if (bpm < 40 || bpm > 300) return false;
+    if (bpm < 40 || bpm > 300) {
+      status(T('status.bpmRange'), 'warn');
+      return false;
+    }
     state.segments[seg.index].bpm = bpm;
-    applyGridSettings();
+    if (!applyGridSettings()) return false;
     saveWorkspace();
     updateQuickBar();
+    status(T('status.bpmApplied', { bpm: String(bpm) }));
     return true;
   }
   /** 点击直改提交：偏移（0.001 精度）。 */
@@ -2131,10 +2134,14 @@
       if (!btn || !state.grid) return;
       const delta = parseFloat(btn.dataset.d);
       if (btn.dataset.q === 'offset') {
-        const next = Math.round((state.offset + delta) * 1000) / 1000;
-        // 全空小节下界：offset 负值不能超过首段一个小节长
         const f0 = state.grid && state.grid.segments && state.grid.segments[0];
-        const barDur0 = f0 && f0.barDur > 0 ? f0.barDur : Infinity;
+        const barDur0 = f0 && f0.barDur > 0 ? f0.barDur : 0;
+        const bars = parseFloat(btn.dataset.bars);
+        // 小节步进取首段 barDur（随 BPM / 拍号即时重算），秒步进仍走 data-d
+        const step = Number.isFinite(bars) && bars ? bars * barDur0 : delta;
+        if (!Number.isFinite(step) || !step) return;
+        const next = Math.round((state.offset + step) * 1000) / 1000;
+        // 全空小节下界：offset 负值不能超过首段一个小节长
         if (next <= -barDur0) {
           status(T('status.offsetLimit'), 'warn');
           return;
@@ -2227,7 +2234,24 @@
       if (m) { bpb = parseInt(m[1], 10); ub = parseInt(m[2], 10); res = bpb; }
       return { bpm, beatsPerBar: Math.max(1, bpb), beatUnit: Math.max(1, ub), resolution: res || bpb };
     }
+    /** 静音段表单：留空表示跟随前段，填了就必须是有效值，否则确认时提示而非静默回落。 */
+    function silentInputError() {
+      const bpmRaw = (silentBpm.value || '').trim();
+      const bpmNum = parseFloat(bpmRaw);
+      if (bpmRaw && !(Number.isFinite(bpmNum) && bpmNum > 0)) return T('status.silentBpmInvalid');
+      const meterRaw = (silentMeter.value || '').trim();
+      if (meterRaw) {
+        const m = /^(\d{1,2})\s*[/:]\s*(\d{1,2})$/.exec(meterRaw);
+        if (!m || parseInt(m[1], 10) < 1 || parseInt(m[2], 10) < 1) return T('status.silentMeterInvalid');
+      }
+      return null;
+    }
     function confirmSilent() {
+      const bad = silentInputError();
+      if (bad) {
+        status(bad, 'warn');
+        return;
+      }
       const p = silentMusicParams();
       const spec = silenceEditor.getSpec();
       const dur = silenceEditor.seconds();
@@ -2341,7 +2365,6 @@
       waveCanvas.width = rect.width;
       waveCanvas.height = rect.height;
       renderWave();
-      renderMixRuler();
     }
     window.addEventListener('resize', fitCanvas);
     setTimeout(fitCanvas, 50);

@@ -40,6 +40,9 @@
     "bpm": "BPM",
     "bpmSeg": "BPM（第 {n} 段）",
     "offset": "偏移",
+    "offsetBarMinus": "-1 小节",
+    "offsetBarPlus": "+1 小节",
+    "offsetBarHint": "步长 {sec} 秒（按第 1 段 BPM 与拍号推出）",
     "editHint": ""
   },
   "seq": {
@@ -144,6 +147,10 @@
     "decodeFailed": "解码失败",
     "decodeFailedMsg": "解码失败：{msg}",
     "bpmApplyFailed": "节拍设置失败：{msg}",
+    "bpmRange": "BPM 需在 40–300 之间",
+    "bpmApplied": "BPM 已更新为 {bpm}",
+    "silentBpmInvalid": "静音段 BPM 需为正数（留空则跟随前段）",
+    "silentMeterInvalid": "静音段拍号格式应为 4/4 这样的正整数比（留空则跟随前段）",
     "trackDone": "音轨采集完成",
     "needGrid": "请先设置节拍网格",
     "selectedRangeOne": "已选定：第 {bar} 小节",

@@ -42,9 +42,9 @@ test('barCellToTime: 基础格区间与末格端点', () => {
   assert.deepEqual(S.barCellToTime(GRID, 3, 4), [4 + 1.5, 4 + 2], '末格 = 小节末尾');
 });
 
-test('barCellToTime: cell 越界 clamp（0→1，超 res→末格）', () => {
-  assert.deepEqual(S.barCellToTime(GRID, 1, 0), [0, 0.5], 'cell=0 clamp 到格 1');
-  assert.deepEqual(S.barCellToTime(GRID, 1, 99), [1.5, 2], 'cell=99 clamp 到末格（第 4 格）');
+test('barCellToTime: cell 越界 → null（截断由输入层负责）', () => {
+  assert.equal(S.barCellToTime(GRID, 1, 0), null, 'cell=0 越界');
+  assert.equal(S.barCellToTime(GRID, 1, 99), null, 'cell=99 越界');
 });
 
 test('barCellToTime: bar 越界/无网格 → null', () => {

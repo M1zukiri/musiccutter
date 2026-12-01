@@ -1,11 +1,13 @@
+// created 2026-12-01 16:41:03 +08:00
 /** 原曲区间：编辑单位只控制视图，两个端点分别记录其定位依据。 */
 (function (global, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./sequence.js'), require('./i18n.js').T);
-  else global.MC.rangeInput = factory(global.MC, global.MC.i18n.T);
-})(typeof self !== 'undefined' ? self : this, function (seq, T) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./sequence.js'), require('./cellStep.js'), require('./i18n.js').T);
+  else global.MC.rangeInput = factory(global.MC, global.MC.cellStep, global.MC.i18n.T);
+})(typeof self !== 'undefined' ? self : this, function (seq, cells, T) {
   'use strict';
   let uid = 0;
   const edges = ['start', 'end'];
+  const FLASH_MS = 460;
 
   function create(container, opts) {
     const name = 'ri' + (++uid);
@@ -22,6 +24,21 @@
       parent.appendChild(el);
       return el;
     }
+    function flash(input) {
+      if (!input) return;
+      input.classList.remove('ri-invalid');
+      void input.offsetWidth;
+      input.classList.add('ri-invalid');
+      setTimeout(() => input.classList.remove('ri-invalid'), FLASH_MS);
+    }
+    function bounds(g) {
+      if (!g || !g.bars || !g.bars.length) return null;
+      return { min: g.bars[0].barNumber || 1, max: g.bars[g.bars.length - 1].barNumber || 1 };
+    }
+    function context(g) {
+      const b = bounds(g) || { min: 1, max: 1 };
+      return cells.ctxOf(bar => seq.barResolution(g, bar), b.min, b.max);
+    }
     function location(edge) {
       const b = item[edge + 'Bar'], c = item[edge + 'Cell'];
       return b && c ? b + T('seq.unitBar') + c + T('seq.unitCell') : '—';
@@ -34,41 +51,72 @@
         blocks[mode].radio.checked = view === mode;
       }
       for (const edge of edges) {
-        const b = item[edge + 'Bar'], c = item[edge + 'Cell'], t = item[edge + 'Time'];
         for (const key of ['Bar','Cell','Time']) fields[edge + key].value = item[edge + key] ?? '';
-        const bounds = g && b && c && seq.barCellToTime(g, b, c);
+        const b = item[edge + 'Bar'], c = item[edge + 'Cell'], t = item[edge + 'Time'];
+        const cellBounds = g && b && c && seq.barCellToTime(g, b, c);
         const native = item[edge + 'Mode'] === 'bars';
         labels[edge].textContent = (edge === 'start' ? T('seq.edgeStart') : T('seq.edgeEnd')) + ' · ' + (native ? T('musicTime.nativeGrid') : T('musicTime.fromSeconds'));
-        if (!native && bounds && Number.isFinite(t)) {
-          const ms = +(Math.max(0,t - bounds[0]) * 1000).toFixed(3);
+        if (!native && cellBounds && Number.isFinite(t)) {
+          const ms = +(Math.max(0,t - cellBounds[0]) * 1000).toFixed(3);
           labels[edge].textContent += ' · ' + T('musicTime.cellOffset', { ms });
-        } else if (!bounds) labels[edge].textContent += ' · ' + T('musicTime.outsideGrid');
-        fixes[edge].disabled = native || !bounds;
-        fixes[edge].title = bounds ? String(bounds[edge === 'start' ? 0 : 1]) + ' s' : '';
+        } else if (!cellBounds) labels[edge].textContent += ' · ' + T('musicTime.outsideGrid');
+        fixes[edge].disabled = native || !cellBounds;
+        fixes[edge].title = cellBounds ? String(cellBounds[edge === 'start' ? 0 : 1]) + ' s' : '';
       }
       blocks.bars.ref.textContent = edges.map(location).join(' – ');
       blocks.time.ref.textContent = edges.map(e => Number.isFinite(item[e+'Time']) ? +(item[e+'Time']).toFixed(6) + ' s' : '—').join(' – ');
     }
-    function commit(edge, mode) {
-      const next = { ...item, [edge + 'Mode']: mode };
-      if (mode === 'time') {
-        const t = fields[edge + 'Time'].valueAsNumber;
-        if (!Number.isFinite(t)) return refresh();
-        next[edge + 'Time'] = t;
-      } else {
-        const b = fields[edge + 'Bar'].valueAsNumber;
-        const c = fields[edge + 'Cell'].value === '' ? 1 : fields[edge + 'Cell'].valueAsNumber;
-        if (!Number.isInteger(b) || b < 1 || !Number.isInteger(c) || c < 1 || (grid() && c > (seq.barResolution(grid(), b) || 0))) return refresh();
-        next[edge + 'Bar'] = b;
-        next[edge + 'Cell'] = c;
-        next[edge + 'Time'] = null;
-      }
+    function commitBars(edge, bar, cell) {
+      const next = { ...item, [edge + 'Mode']: 'bars', [edge + 'Bar']: bar, [edge + 'Cell']: cell, [edge + 'Time']: null };
       next.mode = next.startMode === next.endMode ? next.startMode : 'mixed';
       seq.syncItemTimes(next, grid());
-      if (opts.onChange && Number.isFinite(next.startTime) && Number.isFinite(next.endTime) && next.endTime <= next.startTime) return refresh();
+      if (opts.onChange && Number.isFinite(next.startTime) && Number.isFinite(next.endTime) && next.endTime <= next.startTime) {
+        flash(fields[edge + 'Cell']);
+        return refresh();
+      }
       item = next;
       refresh();
       if (opts.onChange) opts.onChange(spec());
+    }
+    function commit(edge, mode) {
+      if (mode === 'time') {
+        const next = { ...item, [edge + 'Mode']: 'time' };
+        const t = fields[edge + 'Time'].valueAsNumber;
+        if (!Number.isFinite(t)) { flash(fields[edge + 'Time']); return refresh(); }
+        next[edge + 'Time'] = t;
+        next.mode = next.startMode === next.endMode ? next.startMode : 'mixed';
+        seq.syncItemTimes(next, grid());
+        if (opts.onChange && Number.isFinite(next.startTime) && Number.isFinite(next.endTime) && next.endTime <= next.startTime) {
+          flash(fields[edge + 'Time']);
+          return refresh();
+        }
+        item = next;
+        refresh();
+        if (opts.onChange) opts.onChange(spec());
+        return;
+      }
+      const bar = fields[edge + 'Bar'].valueAsNumber;
+      const cell = fields[edge + 'Cell'].value === '' ? 1 : fields[edge + 'Cell'].valueAsNumber;
+      const g = grid();
+      if (!g) {
+        if (!Number.isInteger(bar) || bar < 1 || !Number.isInteger(cell) || cell < 1) {
+          flash(fields[edge + (Number.isInteger(bar) && bar >= 1 ? 'Cell' : 'Bar')]);
+          return refresh();
+        }
+        return commitBars(edge, bar, cell);
+      }
+      const fixed = cells.clampBarCell(bar, cell, context(g));
+      if (fixed.clamped) flash(fields[edge + (fixed.which === 'bar' ? 'Bar' : 'Cell')]);
+      commitBars(edge, fixed.bar, fixed.cell);
+    }
+    function nudgeCell(edge, delta) {
+      const g = grid();
+      if (!g) { flash(fields[edge + 'Cell']); return; }
+      const next = cells.stepBarCell(item[edge + 'Bar'], item[edge + 'Cell'], delta, context(g));
+      if (next.clamped) { flash(fields[edge + 'Bar']); refresh(); return; }
+      fields[edge + 'Bar'].value = next.bar;
+      fields[edge + 'Cell'].value = next.cell;
+      commitBars(edge, next.bar, next.cell);
     }
     for (const mode of ['bars', 'time']) {
       const block = element(root,'span','ri-block ri-block-' + mode);
@@ -92,6 +140,15 @@
           if (key !== 'Time') input.min = '1';
           input.setAttribute('aria-label', side + ' ' + unit);
           input.addEventListener('change', () => commit(edge, mode));
+          if (key === 'Cell') {
+            const box = element(label,'span','ri-step');
+            for (const dir of [1, -1]) {
+              const btn = element(box,'button','ri-step-btn ri-step-' + (dir > 0 ? 'up' : 'down'), dir > 0 ? '▲' : '▼');
+              btn.type = 'button'; btn.tabIndex = -1;
+              btn.setAttribute('aria-label', side + ' ' + unit + (dir > 0 ? ' 进位' : ' 借位'));
+              btn.addEventListener('click', e => { e.preventDefault(); nudgeCell(edge, dir); });
+            }
+          }
           fields[edge+key] = input;
         }
       }
