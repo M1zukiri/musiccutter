@@ -163,6 +163,7 @@
   function renderChannels(tracks, parts, crossfadeSamples, sampleRate, impl) {
     const renderMix = impl && impl.renderMix;
     const layoutMix = impl && impl.layoutMix;
+    const renderMixChannels = impl && impl.renderMixChannels;
     if (typeof renderMix !== 'function' || typeof layoutMix !== 'function') {
       throw new Error('多轨渲染缺少 renderMix/layoutMix');
     }
@@ -178,8 +179,11 @@
       const track = list[t];
       const g = gains[t];
       if (!(g > 0) || !track || !track.channels || !track.channels.length) continue;
+      const renderedChannels = track.channels.length > 1 && typeof renderMixChannels === 'function'
+        ? renderMixChannels(track.channels, parts, crossfadeSamples, sampleRate)
+        : track.channels.map(ch => renderMix(ch, parts, crossfadeSamples, sampleRate));
       for (let sc = 0; sc < track.channels.length; sc++) {
-        const rendered = renderMix(track.channels[sc], parts, crossfadeSamples, sampleRate);
+        const rendered = renderedChannels[sc];
         const targets = track.channels.length === 1 ? channels : [channels[Math.min(sc, chCount - 1)]];
         for (const target of targets) addScaled(target, rendered, g);
       }

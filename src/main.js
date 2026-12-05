@@ -297,7 +297,7 @@
     if (patch.solo != null) track.solo = !!patch.solo;
     player.resetCache();
     refreshTrackPanel();
-    if (player.isMixPlaying()) player.seekMix(player.currentTime());
+    if (player.isMixPlaying()) player.seekMix(player.currentMixTime());
   }
 
   function removeTrack(id) {
@@ -442,6 +442,12 @@
         lowDb: Number(it.lowDb) || 0,
         highDb: Number(it.highDb) || 0,
         semitones: Number(it.semitones) || 0,
+        speed: seq.speedOf(it),
+        speedMode: it.speedMode || 'speed',
+        targetDurationSec: it.targetDurationSec,
+        targetBars: it.targetBars,
+        targetCells: it.targetCells,
+        speedGrid: seq.speedMusicContext(it, state.grid),
         fadeInMs: Number(it.fadeInMs) || 0,
         fadeOutMs: Number(it.fadeOutMs) || 0,
         joinInMs: it.joinInMs == null ? null : Number(it.joinInMs),
@@ -541,7 +547,13 @@
       item.highDb = Math.max(-12, Math.min(12, Number(patch.highDb) || 0));
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'semitones')) {
-      item.semitones = Math.max(-12, Math.min(12, Math.round(Number(patch.semitones) || 0)));
+      item.semitones = Math.max(-12, Math.min(12, num0(patch.semitones)));
+    }
+    if (item.silent && Number.isFinite(Number(patch.targetDurationSec)) && Number(patch.targetDurationSec) > 0) {
+      item.durationSec = Number(patch.targetDurationSec);
+      item.unit = 'sec';
+    } else {
+      seq.patchItemSpeed(item, patch, state.grid);
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'fadeInMs')) {
       item.fadeInMs = Math.max(0, Math.min(5000, Math.round(Number(patch.fadeInMs) || 0)));
@@ -1015,6 +1027,11 @@
         lowDb: Number(it.lowDb) || 0,
         highDb: Number(it.highDb) || 0,
         semitones: Number(it.semitones) || 0,
+        speed: seq.speedOf(it),
+        speedMode: it.speedMode,
+        targetDurationSec: it.targetDurationSec,
+        targetBars: it.targetBars,
+        targetCells: it.targetCells,
         joinInMs: it.joinInMs == null ? null : it.joinInMs,
     joinOutMs: it.joinOutMs == null ? null : it.joinOutMs,
         joinMode: it.joinMode || undefined,
@@ -1069,6 +1086,11 @@
         lowDb: num0(rec.lowDb),
         highDb: num0(rec.highDb),
         semitones: num0(rec.semitones),
+        speed: rec.speed == null ? 1 : num0(rec.speed),
+        speedMode: ['speed', 'time', 'music'].includes(rec.speedMode) ? rec.speedMode : 'speed',
+        targetDurationSec: num0(rec.targetDurationSec),
+        targetBars: num0(rec.targetBars),
+        targetCells: num0(rec.targetCells),
         joinInMs: num0OrNull(rec.joinInMs != null ? rec.joinInMs : rec.joinMs),
         joinOutMs: num0OrNull(rec.joinOutMs),
         fadeInCurve: normalizeCurveInput(rec.fadeInCurve),
@@ -1129,6 +1151,7 @@
       }
       if (it) {
         Object.assign(it, mixFields);
+        seq.syncItemSpeed(it, state.grid);
         state.sequence.push(it);
       }
     }
@@ -1853,6 +1876,7 @@
     state: state,
     sequence: seq,
     renderMix: exp.renderMix2,
+    renderMixChannels: exp.renderMixChannels,
     layoutMix: exp.layoutMix,
     renderChannels: MC.tracks.renderChannels,
     getTracks: currentTracks,

@@ -150,7 +150,8 @@
    * 绝不保留陈旧缓存。
    */
   function syncItemTimes(item, grid) {
-    if (!item || item.silent || !grid) return;
+    if (!item || item.silent) return;
+    if (!grid) { syncItemSpeed(item, grid); return; }
     for (const edge of ['start', 'end']) {
       const start = edge === 'start';
       const b = edge + 'Bar', c = edge + 'Cell', t = edge + 'Time';
@@ -167,6 +168,7 @@
     if (item.mode === 'bars' && (item.startTime == null || item.endTime == null)) {
       item.startTime = item.endTime = null;
     }
+    syncItemSpeed(item, grid);
   }
 
   /** 网格/参数变化后重算全部非静音段的派生缓存（音乐单位段随动；时间锚定段内容不动）。 */
@@ -253,6 +255,7 @@
     return {
       start: toS(item.startTime),
       end: toS(item.endTime),
+      ...(speedOf(item) !== 1 ? { speed: speedOf(item) } : {}),
       fadeIn: Math.round((item.fadeInMs / 1000) * sampleRate),
       fadeOut: Math.round((item.fadeOutMs / 1000) * sampleRate),
       fadeInCurve: item.fadeInCurve,
@@ -277,9 +280,70 @@
     return items.map((it) => itemToPart(it, sampleRate));
   }
 
-  /** 序列项时长（秒）；静音段用 durationSec，普通段 = end − start。 */
+  function speedOf(item) {
+    const speed = Number(item.speed);
+    return item.silent || !Number.isFinite(speed) || speed <= 0 ? 1 : Math.max(0.5, Math.min(2, speed));
+  }
+
+  function speedMusicContext(item, grid) {
+    if (!grid || item.silent || !(item.endTime > item.startTime)) return null;
+    const segments = (grid.segments || []).filter(s => s.endTime > item.startTime && s.startTime < item.endTime);
+    const s = segments[0];
+    if (!s || !(s.barDur > 0)) return null;
+    const resolution = Number(s.resolution) || Number(s.beatsPerBar) || 4;
+    if (segments.some(t => t.bpm !== s.bpm || t.barDur !== s.barDur || t.beatsPerBar !== s.beatsPerBar || t.beatUnit !== s.beatUnit || (Number(t.resolution) || Number(t.beatsPerBar) || 4) !== resolution)) return null;
+    if (segments[0].startTime > item.startTime + 1e-6 || segments[segments.length - 1].endTime < item.endTime - 1e-6) return null;
+    const cellDur = s.barDur / resolution;
+    if (segments.some((t, i) => i > 0 && (Math.abs(t.startTime - segments[i - 1].endTime) > 1e-6 || Math.abs((t.startTime - s.startTime) / s.barDur - Math.round((t.startTime - s.startTime) / s.barDur)) > 1e-6))) return null;
+    return { barDur: s.barDur, cellDur, resolution };
+  }
+
+  function syncItemSpeed(item, grid) {
+    if (!item || item.silent || !(item.endTime > item.startTime)) return;
+    const source = item.endTime - item.startTime;
+    const music = speedMusicContext(item, grid);
+    let target = Number(item.targetDurationSec);
+    if (item.speedMode === 'music' && music) {
+      target = Number(item.targetBars) * music.barDur + Number(item.targetCells) * music.cellDur;
+    }
+    if ((item.speedMode === 'time' || item.speedMode === 'music') && target > 0 && Number.isFinite(target)) {
+      item.speed = Math.max(0.5, Math.min(2, source / target));
+      item.targetDurationSec = source / item.speed;
+      if (item.speedMode === 'music' && music && Math.abs(target - item.targetDurationSec) > 1e-9) {
+        item.targetBars = Math.floor(item.targetDurationSec / music.barDur);
+        item.targetCells = (item.targetDurationSec - item.targetBars * music.barDur) / music.cellDur;
+      }
+    } else if (item.speed !== undefined) {
+      item.speed = speedOf(item);
+    }
+  }
+
+  function patchItemSpeed(item, patch, grid) {
+    if (!item || item.silent) return false;
+    const own = key => Object.prototype.hasOwnProperty.call(patch, key);
+    if (own('speed')) {
+      if (!(Number(patch.speed) > 0) || !Number.isFinite(Number(patch.speed))) return false;
+      item.speedMode = 'speed';
+      item.speed = Number(patch.speed);
+    } else if (own('targetDurationSec')) {
+      if (!(Number(patch.targetDurationSec) > 0) || !Number.isFinite(Number(patch.targetDurationSec))) return false;
+      item.speedMode = 'time';
+      item.targetDurationSec = Number(patch.targetDurationSec);
+    } else if (own('targetBars') && own('targetCells')) {
+      const music = speedMusicContext(item, grid);
+      const bars = Number(patch.targetBars), cells = Number(patch.targetCells);
+      if (!music || !Number.isFinite(bars) || !Number.isFinite(cells) || bars < 0 || cells < 0 || !(bars + cells > 0)) return false;
+      item.speedMode = 'music';
+      item.targetBars = bars;
+      item.targetCells = cells;
+    } else return false;
+    syncItemSpeed(item, grid);
+    return true;
+  }
+
+  /** 序列项成片时长（秒），不扣除接缝。 */
   function itemDuration(item) {
-    return item.silent ? item.durationSec : item.endTime - item.startTime;
+    return item.silent ? item.durationSec : (item.endTime - item.startTime) / speedOf(item);
   }
 
   /**
@@ -378,6 +442,10 @@
     itemToPart,
     itemsToParts,
     itemDuration,
+    speedOf,
+    speedMusicContext,
+    syncItemSpeed,
+    patchItemSpeed,
     isEmptyItem,
     validItems,
     totalDuration,

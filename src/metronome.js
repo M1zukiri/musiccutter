@@ -10,12 +10,12 @@
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('./musicTime.js'));
+    module.exports = factory(require('./musicTime.js'), require('./export.js'));
   } else {
     global.MC = global.MC || {};
-    global.MC.metronome = factory(global.MC.musicTime);
+    global.MC.metronome = factory(global.MC.musicTime, global.MC);
   }
-})(typeof self !== 'undefined' ? self : this, function (musicTime) {
+})(typeof self !== 'undefined' ? self : this, function (musicTime, mix) {
   'use strict';
 
   const EPS = 1e-6;
@@ -148,12 +148,12 @@
     return nextInBar(start, end, tMix, bar, ci);
   }
 
-  /** 按采样布局逐段排程 [from, to)，接缝块归进入段；原曲坐标与静音段时钟独立。 */
+  /** 按成片可视区间逐段排程 [from, to)；原曲坐标与静音段时钟独立。 */
   function mixClicks(timeline, items, sampleRate, segments, from, to, noteUnit) {
     const { parts, layout } = timeline;
     const out = [];
     const byId = new Map(items.map(item => [item.id, item]));
-    // 段的可视起点 = body 起点回退接缝块（2·seamIn），段间无缝衔接
+    // 段的可视起点 = 主体起点回退归本段的接缝半边。
     const visibleStart = (i) => {
       const span = layout.spans[i];
       return (span.visAt != null ? span.visAt : span.at - (span.seamIn || 0)) / sampleRate;
@@ -166,11 +166,12 @@
       const part = parts[i], item = byId.get(part.id) || items[i];
       const origin = part.silent ? start : part.start / sampleRate;
       const lo = Math.max(from, start), hi = Math.min(to, end);
-      let after = origin + (lo - start) - EPS;
+      const ratio = mix.partSourceRatio(part, layout.spans[i].visLen ?? mix.partOutputLength(part));
+      let after = origin + (lo - start) * ratio - EPS;
       while (true) {
         const n = part.silent ? nextClickInSilent(item, start, after, noteUnit) : nextClick(segments, after, noteUnit);
         if (!n || !(n.t > after)) break;
-        const mt = start + (n.t - origin);
+        const mt = start + (n.t - origin) / ratio;
         if (mt >= hi) break;
         if (mt >= lo) out.push({ t: mt, accent: n.accent });
         after = n.t;

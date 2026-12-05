@@ -10,12 +10,12 @@
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('./export.js'));
   } else {
     global.MC = global.MC || {};
-    global.MC.player = factory();
+    global.MC.player = factory(global.MC);
   }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, function (mix) {
   'use strict';
 
   const MTR_TONES = {
@@ -58,6 +58,7 @@
     const seq = deps.sequence;
     const renderMix = deps.renderMix;
     const layoutMix = deps.layoutMix || null;
+    const renderMixChannels = deps.renderMixChannels;
     const renderChannels = deps.renderChannels || null;
     const getTracks = deps.getTracks || function () {
       return state.rawMono ? [{ channels: [state.rawMono], gainDb: 0, muted: false, solo: false }] : [];
@@ -260,47 +261,28 @@
       let totalSamples = 0;
       for (const p of parts) {
         if (!(p.end > p.start)) continue;
-        const len = Math.floor(p.end - p.start) || 0;
+        const len = mix.partOutputLength(p);
         spans.push({ at: totalSamples, len: len, overlap: 0 });
         totalSamples += len;
       }
       return { totalSamples: totalSamples, spans: spans };
     }
 
-    /**
-     * 拼接时间轴 → 原曲时间（播放线显示用）。接缝块前半是前一段的尾部 [a1−tA, a1)，
-     * 后半是进入段的头部 [b0, b0+tB)；静音段无原曲区间：播放线冻结在静音前位置。
-     */
+    /** 按整段可视区间映射原曲坐标；静音段冻结在上一非静音段的末尾。 */
     function mixToOriginalTime(mt) {
       const { parts, layout } = timeline();
       const sr = state.sampleRate || 1;
       if (!layout.spans.length) return 0;
       const m = Math.max(0, mt);
-      if (!Array.isArray(layout.seams)) return legacyMixToOriginalTime(m);
+      if (layout.spans[0].visAt == null) return legacyMixToOriginalTime(m);
       let lastT = 0;
       for (let i = 0; i < layout.spans.length; i++) {
         const span = layout.spans[i];
-        const p = parts[i] || {};
-        if (i > 0) {
-          const seam = layout.seams[i - 1];
-          if (seam) {
-            const from = seam.at / sr;
-            const tA = seam.tA / sr; // 前一段的淡出接缝
-            const to = from + seam.len / sr;
-            if (m < to) {
-              const prev = parts[i - 1] || {};
-              if (m < from + tA) {
-                if (prev.silent) return lastT;
-                return prev.end / sr - tA + (m - from);
-              }
-              if (p.silent) return lastT;
-              return p.start / sr + (m - from - tA);
-            }
-          }
-        }
-        if (m < (span.at + span.len) / sr) {
+        const p = parts[i];
+        if (m < (span.visAt + span.visLen) / sr) {
           if (p.silent) return lastT;
-          const at = p.start / sr + span.seamIn / sr + (m - span.at / sr);
+          const ratio = mix.partSourceRatio(p, span.visLen);
+          const at = p.start / sr + (m - span.visAt / sr) * ratio;
           return Math.max(p.start / sr, Math.min(p.end / sr, at));
         }
         if (!p.silent) lastT = p.end / sr;
@@ -322,7 +304,7 @@
         if (m * sr < endSample) {
           const p = parts[i];
           if (p.silent) return lastT;
-          const t = p.start / sr + (m - span.at / sr);
+          const t = p.start / sr + (m - span.at / sr) * mix.partSourceRatio(p, mix.partOutputLength(p));
           return Math.max(p.start / sr, Math.min(p.end / sr, t));
         }
         const p = parts[i];
@@ -331,11 +313,12 @@
       return lastT;
     }
 
+    function currentMixTime() {
+      return mixPlaying ? playStartPos + (playCtx.currentTime - playStartCtxTime) : mixPos;
+    }
+
     function currentTime() {
-      if (mixPlaying) {
-        const mt = playStartPos + (playCtx.currentTime - playStartCtxTime);
-        return mixToOriginalTime(mt);
-      }
+      if (mixPlaying) return mixToOriginalTime(currentMixTime());
       if (state.kind === 'video') return video.time();
       if (playCtx && playSource) return playStartPos + (playCtx.currentTime - playStartCtxTime);
       return null;
@@ -487,6 +470,7 @@
       if (renderChannels && tracks.length) {
         return renderChannels(tracks, tl.parts, tl.crossfade, state.sampleRate, {
           renderMix: renderMix,
+          renderMixChannels: renderMixChannels,
           layoutMix: layoutMix,
         }).channels;
       }
@@ -666,6 +650,7 @@
       pause: pause,
       stop: stop,
       currentTime: currentTime,
+      currentMixTime: currentMixTime,
       currentPlayTime: currentTime, // SPEC §7 契约名：保留 currentPlayTime（与 currentTime 同一函数）
       mixToOriginalTime: mixToOriginalTime,
       getMixBuffer: getMixBuffer,

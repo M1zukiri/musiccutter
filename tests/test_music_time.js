@@ -89,3 +89,14 @@ test('6/8 原曲与静音点击共用四分音符速度；长音符绝不跨过�
     assert.deepEqual(M.nextClickInSilent(silence, 0, from, unit), expected);
   }
 });
+
+test('成片节拍器按各段倍速映射拍点，接缝仍以可视段边界切换', () => {
+  const segs = grid([{ bpm: 120, beatsPerBar: 4 }], 8).segments;
+  const parts = [{ id: 'a', start: 0, end: 4000, speed: 2 }, { id: 'b', start: 6000, end: 7000, speed: 0.5 }];
+  const timeline = { parts, layout: require('../src/export.js').layoutMix(parts, 200) };
+  const clicks = M.mixClicks(timeline, parts, 1000, segs, 1.4, 3.5, 4);
+  assert.deepEqual(clicks, [
+    { t: 1.5, accent: false }, { t: 1.75, accent: false },
+    { t: 2, accent: true }, { t: 3, accent: false },
+  ]);
+});

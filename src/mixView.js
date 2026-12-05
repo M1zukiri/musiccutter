@@ -5,6 +5,8 @@
  *   layout = { totalSamples, spans: [{ at, len, overlap }] }  // 全部为输出采样点，结束排他
  *   items  = [{ id, name?, silent?, gainDb?, lowDb?, highDb?,
  *               fadeInMs?, fadeOutMs?, joinInMs?, joinOutMs?,
+ *               speed?, speedMode?, targetDurationSec?, targetBars?, targetCells?,
+ *               speedGrid?: { barDur, cellDur }, // 秒；无网格或跨节拍基准时为 null
  *               source?: { label?, startSec?, endSec? } }]
  *
  * 约定：
@@ -47,6 +49,8 @@ const MIN_SEG_PX = 6;
   const EQ_DB_MAX = 12;
   const SEMITONE_MIN = -12;
   const SEMITONE_MAX = 12;
+  const MIN_SPEED = 0.5;
+  const MAX_SPEED = 2;
   const STEP_MS = 10;
   const STEP_MS_BIG = 100;
   const STEP_MS_PAGE = 1000;
@@ -55,7 +59,7 @@ const MIN_SEG_PX = 6;
     gainDb: { min: GAIN_DB_MIN, max: GAIN_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.gain' },
     lowDb: { min: EQ_DB_MIN, max: EQ_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.low' },
     highDb: { min: EQ_DB_MIN, max: EQ_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.high' },
-    semitones: { min: SEMITONE_MIN, max: SEMITONE_MAX, step: 1, kind: 'st', labelKey: 'mix.pitch' },
+    semitones: { min: SEMITONE_MIN, max: SEMITONE_MAX, step: 0.01, kind: 'st', labelKey: 'mix.pitch' },
     fadeInMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeIn' },
     fadeOutMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeOut' },
     joinInMs: { min: 0, max: 0, step: STEP_MS, kind: 'ms', labelKey: 'mix.joinIn' },
@@ -145,7 +149,15 @@ const MIN_SEG_PX = 6;
     '.mv-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 6px}',
     '.mv-field[data-mv-row="fadeInMs"],.mv-field[data-mv-row="fadeOutMs"],',
     '.mv-field[data-mv-row="joinInMs"],.mv-field[data-mv-row="joinOutMs"],',
-    '.mv-mode-row{grid-column:1/-1}',
+    '.mv-mode-row,.mv-field[data-mv-row="semitones"],.mv-speed{grid-column:1/-1}',
+    '.mv-pitch-slider{flex:1 1 45px;min-width:40px;margin:0 5px;accent-color:var(--mv-accent)}',
+    '.mv-speed{display:grid;gap:4px}',
+    '.mv-speed .mv-input{width:50px}',
+    '.mv-speed .mv-field{flex-wrap:wrap}',
+    '.mv-speed-entry{display:flex;align-items:center;gap:4px}',
+    '.mv-speed-entry-music{flex:1 0 100%;justify-content:flex-end}',
+    '.mv-speed select{color:inherit}',
+    '.mv-speed-readout{margin:0;color:var(--mv-mute);font:11px Consolas,monospace}',
     '.mv-group{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 8px}',
     '.mv-group-title{grid-column:1/-1;margin:2px 0 0;font:700 10px Consolas,monospace;',
     'letter-spacing:.08em;color:var(--mv-mute)}',
@@ -313,11 +325,17 @@ const MIN_SEG_PX = 6;
     if (!Number.isFinite(v)) return null;
     const lim = limits || { min: spec.min, max: spec.max };
     const clamped = clamp(v, lim.min, lim.max);
-    if (spec.kind === 'st') return Math.round(clamped);
+    if (spec.kind === 'st') return Math.round(clamped * 100) / 100;
     return spec.kind === 'ms' ? Math.round(clamped) : trimDb(clamped);
   }
 
-  /** 数据规范化：缺省 DSP 参数补 0，joinMs 保持 null 表示「未单段设置」。 */
+  function normalizeSpeedGrid(grid) {
+    if (!grid || !Number.isFinite(grid.barDur) || !Number.isFinite(grid.cellDur)
+      || !(grid.barDur > 0 && grid.cellDur > 0)) return null;
+    return grid;
+  }
+
+  /** 数据规范化：缺省 DSP 参数补 0，两侧接缝保持 null 表示「未单段设置」。 */
   function normalizeItems(items, layout, sampleRate) {
     if (!Array.isArray(items)) throw new TypeError('mixView: items 必须是数组');
     if (items.length !== layout.spans.length) {
@@ -342,6 +360,12 @@ const MIN_SEG_PX = 6;
         lowDb: clampField('lowDb', num('lowDb'), limitsFor('lowDb', i, layout, sampleRate)),
         highDb: clampField('highDb', num('highDb'), limitsFor('highDb', i, layout, sampleRate)),
         semitones: clampField('semitones', num('semitones'), limitsFor('semitones', i, layout, sampleRate)),
+        speed: num('speed') > 0 ? clamp(num('speed'), MIN_SPEED, MAX_SPEED) : 1,
+        speedMode: item.speedMode === 'time' || item.speedMode === 'music' ? item.speedMode : 'speed',
+        targetDurationSec: num('targetDurationSec'),
+        targetBars: Math.max(0, num('targetBars')),
+        targetCells: Math.max(0, num('targetCells')),
+        speedGrid: normalizeSpeedGrid(item.speedGrid),
         fadeInMs: clampField('fadeInMs', num('fadeInMs'), limitsFor('fadeInMs', i, layout, sampleRate)),
         fadeOutMs: clampField('fadeOutMs', num('fadeOutMs'), limitsFor('fadeOutMs', i, layout, sampleRate)),
         joinInMs: null,
@@ -582,6 +606,25 @@ const MIN_SEG_PX = 6;
         unitSel.addEventListener('change', () => setUnit(field, unitSel.value));
       }
       row.appendChild(name);
+      let slider = null;
+      if (field === 'semitones') {
+        slider = el(doc, 'input', 'mv-pitch-slider');
+        slider.type = 'range';
+        slider.min = String(spec.min);
+        slider.max = String(spec.max);
+        slider.step = '0.1';
+        slider.setAttribute('aria-label', T('mix.pitchSlider'));
+        slider.addEventListener('input', () => {
+          if (!slider.disabled) input.value = slider.value;
+        });
+        slider.addEventListener('change', () => {
+          if (!slider.disabled) {
+            input.value = slider.value;
+            commitInput(field);
+          }
+        });
+        row.appendChild(slider);
+      }
       row.appendChild(input);
       if (unitSel) row.appendChild(unitSel);
       else row.appendChild(unit);
@@ -621,7 +664,7 @@ const MIN_SEG_PX = 6;
           input.blur();
         }
       });
-      fieldRefs[field] = { row, input, name, unit, unitSel, noJoin, follow, curveBtn, boundId: null };
+      fieldRefs[field] = { row, input, slider, name, unit, unitSel, noJoin, follow, curveBtn, boundId: null };
     }
 
     const msUnit = T('mix.msUnit');
@@ -629,6 +672,155 @@ const MIN_SEG_PX = 6;
     buildField('lowDb', 'dB');
     buildField('highDb', 'dB');
     buildField('semitones', T('mix.stUnit'));
+
+    const speedGroup = el(doc, 'div', 'mv-speed');
+    const speedRow = el(doc, 'div', 'mv-field');
+    const speedName = el(doc, 'span', 'mv-field-name', T('mix.speed'));
+    const speedSelect = el(doc, 'select', 'mv-unit-sel');
+    speedSelect.setAttribute('aria-label', T('mix.speedMode'));
+    for (const [value, label] of [['speed', T('mix.speedRatio')], ['time', T('mix.speedTime')], ['music', T('mix.speedMusic')]]) {
+      const option = el(doc, 'option', '', label);
+      option.value = value;
+      speedSelect.appendChild(option);
+    }
+    speedSelect.addEventListener('change', () => commitSpeed(speedSelect.value));
+    const speedInputs = {};
+    function makeSpeedEntry(mode, fields) {
+      const entry = el(doc, 'div', 'mv-speed-entry mv-speed-entry-' + mode);
+      for (const [field, unit, label, min, max, step] of fields) {
+        const input = el(doc, 'input', 'mv-input');
+        input.type = 'number';
+        input.min = String(min);
+        if (max != null) input.max = String(max);
+        input.step = step;
+        input.setAttribute('data-mv-field', field);
+        input.setAttribute('aria-label', label);
+        input.addEventListener('change', () => commitSpeed(mode, input));
+        input.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter' && e.key !== 'Escape') return;
+          e.preventDefault();
+          if (e.key === 'Enter') commitSpeed(mode, input);
+          else updateSpeed(true);
+          input.blur();
+        });
+        speedInputs[field] = input;
+        entry.appendChild(input);
+        entry.appendChild(el(doc, 'span', 'mv-unit', unit));
+      }
+      speedRow.appendChild(entry);
+      return entry;
+    }
+    speedRow.appendChild(speedName);
+    speedRow.appendChild(speedSelect);
+    const speedEntries = {
+      speed: makeSpeedEntry('speed', [['speed', '×', T('mix.speedRatio'), MIN_SPEED, MAX_SPEED, '0.01']]),
+      time: makeSpeedEntry('time', [['targetDurationSec', T('mix.speedSeconds'), T('mix.speedTime'), 0, null, '0.001']]),
+      music: makeSpeedEntry('music', [
+        ['targetBars', T('mix.unitBar'), T('mix.speedBars'), 0, null, '1'],
+        ['targetCells', T('mix.unitCell'), T('mix.speedCells'), 0, null, 'any'],
+      ]),
+    };
+    const speedReadout = el(doc, 'p', 'mv-speed-readout');
+    const speedGridHint = el(doc, 'p', 'mv-join-hint', T('mix.speedNoGrid'));
+    speedGroup.appendChild(speedRow);
+    speedGroup.appendChild(speedReadout);
+    speedGroup.appendChild(speedGridHint);
+    fieldsEl.appendChild(speedGroup);
+    let speedBoundId = null;
+    const speedShownValues = {};
+
+    function speedValues(item) {
+      const duration = segGeom(layout.spans[selectedIndex]).width / sampleRate;
+      const grid = item.speedGrid;
+      const values = {
+        speed: item.speed,
+        targetDurationSec: !item.silent && item.speedMode !== 'speed' && item.targetDurationSec > 0 ? item.targetDurationSec : duration,
+        targetBars: 0,
+        targetCells: 0,
+      };
+      if (item.speedMode === 'music') {
+        values.targetBars = item.targetBars;
+        values.targetCells = item.targetCells;
+      } else if (grid) {
+        const sec = values.targetDurationSec;
+        const bars = Math.floor(sec / grid.barDur);
+        values.targetBars = bars;
+        values.targetCells = Math.max(0, (sec - bars * grid.barDur) / grid.cellDur);
+      }
+      return values;
+    }
+
+    function displayedSpeedMode(item) {
+      return item.silent || (item.speedMode === 'music' && !item.speedGrid) ? 'time' : item.speedMode;
+    }
+
+    function updateSpeed(force = false) {
+      const item = items[selectedIndex];
+      if (!item) return;
+      speedName.textContent = item.silent ? T('mix.silentDuration') : T('mix.speed');
+      speedSelect.hidden = item.silent;
+      speedSelect.disabled = item.silent;
+      speedReadout.hidden = item.silent;
+      speedInputs.targetDurationSec.setAttribute('aria-label', item.silent ? T('mix.silentDuration') : T('mix.speedTime'));
+      const mode = displayedSpeedMode(item);
+      speedSelect.value = item.speedMode;
+      speedSelect.childNodes[2].disabled = !item.speedGrid;
+      speedGridHint.hidden = item.silent || !!item.speedGrid;
+      speedGridHint.textContent = item.speedMode === 'music' ? T('mix.speedGridFallback') : T('mix.speedNoGrid');
+      for (const [key, entry] of Object.entries(speedEntries)) entry.hidden = key !== mode;
+      for (const [field, value] of Object.entries(speedValues(item))) {
+        const input = speedInputs[field];
+        const text = String(value);
+        input.disabled = input.parentNode.hidden;
+        if (force || speedBoundId !== item.id || doc.activeElement !== input || speedShownValues[field] !== text) {
+          input.value = text;
+        }
+        speedShownValues[field] = text;
+      }
+      speedBoundId = item.id;
+      speedReadout.textContent = T('mix.speedReadout', {
+        speed: Number(item.speed.toFixed(4)),
+        sec: Number((segGeom(layout.spans[selectedIndex]).width / sampleRate).toFixed(3)),
+      });
+    }
+
+    function commitSpeed(mode, input) {
+      const item = items[selectedIndex];
+      if (destroyed || !item || !onPatch || (item.silent && (!input || mode !== 'time'))) return;
+      const previousMode = displayedSpeedMode(item);
+      if (input ? input.disabled || mode !== previousMode : mode === item.speedMode) return;
+      if (mode === 'music' && !item.speedGrid) {
+        updateSpeed(true);
+        return;
+      }
+      const values = speedValues(item);
+      if (input) {
+        const field = input.getAttribute('data-mv-field');
+        const value = input.value === '' ? NaN : Number(input.value);
+        if (value === values[field]) return;
+        values[field] = value;
+      }
+      let patch = null;
+      if (mode === 'speed' && Number.isFinite(values.speed) && values.speed > 0) {
+        patch = { speed: clamp(values.speed, MIN_SPEED, MAX_SPEED) };
+      } else if (mode === 'time' && Number.isFinite(values.targetDurationSec) && values.targetDurationSec > 0) {
+        patch = { targetDurationSec: values.targetDurationSec };
+      } else if (mode === 'music') {
+        const { targetBars, targetCells } = values;
+        const sec = targetBars * item.speedGrid.barDur + targetCells * item.speedGrid.cellDur;
+        if (targetBars >= 0 && targetCells >= 0 && Number.isFinite(sec) && sec > 0) patch = { targetBars, targetCells };
+      }
+      if (patch) onPatch(item.id, patch);
+      updateSpeed(true);
+      if (input) {
+        const field = input.getAttribute('data-mv-field');
+        const current = items[selectedIndex];
+        const clamped = mode === 'speed' ? patch && patch.speed !== values.speed
+          : current && current.id === item.id && current !== item && Math.abs(Number(input.value) - values[field]) > 1e-9;
+        if (!patch || clamped) flashInput(input);
+      }
+    }
+
     buildField('fadeInMs', msUnit);
     buildField('fadeOutMs', msUnit);
     buildField('joinInMs', msUnit);
@@ -745,7 +937,7 @@ const MIN_SEG_PX = 6;
 
     function displayFieldValue(field, value) {
       const kind = FIELDS[field] && FIELDS[field].kind;
-      return kind === 'db' ? formatDb(value) : String(Math.round(value));
+      return kind === 'db' ? formatDb(value) : String(value);
     }
 
     function paintHandle(index, field, value) {
@@ -996,8 +1188,11 @@ const MIN_SEG_PX = 6;
       srcPosEl.textContent = item.source && item.source.startSec != null && item.source.endSec != null
         ? formatClock(item.source.startSec) + ' — ' + formatClock(item.source.endSec)
         : T('mix.none');
-      mixPosEl.textContent = formatClock(span.at / sampleRate) + ' — ' + formatClock((span.at + span.len) / sampleRate);
-      durEl.textContent = T('mix.seconds', { sec: ((span.len / sampleRate)).toFixed(1) });
+      const geo = segGeom(span);
+      const from = formatClock(geo.left / sampleRate);
+      const to = formatClock((geo.left + geo.width) / sampleRate);
+      mixPosEl.textContent = from + ' — ' + to;
+      durEl.textContent = T('mix.seconds', { sec: (geo.width / sampleRate).toFixed(1) });
       neighborsEl.textContent = neighborsText(selectedIndex);
 
       for (const field of ['gainDb', 'lowDb', 'highDb', 'semitones', 'fadeInMs', 'fadeOutMs', 'joinInMs', 'joinOutMs']) {
@@ -1018,6 +1213,10 @@ const MIN_SEG_PX = 6;
         ref.boundId = String(item.id);
         const disabled = absent || (!!item.silent && !joinField);
         ref.input.disabled = disabled;
+        if (ref.slider) {
+          ref.slider.disabled = disabled;
+          ref.slider.value = String(value);
+        }
         const inherited = joinField && !absent && item[field] == null;
         ref.name.textContent = absent
           ? T(FIELDS[field].labelKey) + ' · ' + T('mix.joinAbsent')
@@ -1049,6 +1248,7 @@ const MIN_SEG_PX = 6;
         }
         if (joinField && ref.follow) ref.follow.hidden = absent || item[field] == null;
       }
+      updateSpeed();
       joinHint.hidden = selectedIndex === 0;
       preview.disabled = selectedIndex === 0 || !onPreviewSeam;
       preview.setAttribute('aria-label', T('mix.previewSeamAria', {
@@ -1058,8 +1258,8 @@ const MIN_SEG_PX = 6;
       statusEl.textContent = T('mix.status', {
         letter: letterOf(selectedIndex),
         name: itemName(selectedIndex),
-        from: formatClock(span.at / sampleRate),
-        to: formatClock((span.at + span.len) / sampleRate),
+        from,
+        to,
       });
     }
 
@@ -1068,9 +1268,9 @@ const MIN_SEG_PX = 6;
       if (!items.length) return;
       const total = layout.totalSamples;
       for (let i = 0; i < items.length; i++) {
-        const span = layout.spans[i];
-        const pct = percentOf(span.at, total);
-        const tick = el(doc, 'span', 'mv-tick' + (i === 0 ? ' is-start' : ''), formatClock(span.at / sampleRate));
+        const start = segGeom(layout.spans[i]).left;
+        const pct = percentOf(start, total);
+        const tick = el(doc, 'span', 'mv-tick' + (i === 0 ? ' is-start' : ''), formatClock(start / sampleRate));
         tick.style.left = pct + '%';
         axis.appendChild(tick);
       }

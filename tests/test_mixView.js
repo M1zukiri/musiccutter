@@ -317,10 +317,10 @@ test('create：渲染段、检查器与手柄，首段无接缝控件', () => {
   assert.strictEqual(inputOf(doc, 'semitones').min, '-12');
   assert.strictEqual(inputOf(doc, 'semitones').max, '12');
   assert.ok(inputOf(doc, 'joinInMs').disabled, '首段淡入接缝输入禁用');
-  assert.strictEqual(doc.querySelectorAll('.mv-field').length, 9); // 8 个数值字段 + 接缝策略
+  assert.strictEqual(doc.querySelectorAll('.mv-field').length, 10); // 8 个数值字段 + 变速 + 接缝策略
   assert.strictEqual(doc.querySelectorAll('.mv-mode-sel').length, 1);
-  // 淡入、淡出、接缝三个时长字段都能切换毫秒 / 格 / 小节（dB 字段没有单位下拉）
-  assert.strictEqual(doc.querySelectorAll('.mv-unit-sel').length - doc.querySelectorAll('.mv-mode-sel').length, 4);
+  // 两侧淡化与两侧接缝都能切换毫秒 / 格 / 小节。
+  assert.strictEqual(doc.querySelectorAll('.mv-unit-sel').length, 6); // 另含变速与接缝策略
   assert.strictEqual(doc.querySelectorAll('.mv-tick').length, 3); // 起点 + 第 2 段起点 + 终点
 });
 
@@ -389,6 +389,137 @@ test('精确输入：change 提交并夹取，Enter 也提交，非法输入回�
   gain.dispatchEvent(makeEvent('change'));
   assert.strictEqual(calls.patch.length, 2);
   assert.strictEqual(gain.value, '24');
+});
+
+test('变调滑块每格 0.1 半音，数值可编辑并回填到 0.01 半音', () => {
+  const items = [{ id: 'a', semitones: -0.01 }, { id: 'b', semitones: 0.13 }];
+  const { doc, view, calls } = makeView({ items });
+  const pitch = inputOf(doc, 'semitones');
+  const slider = doc.querySelectorAll('.mv-pitch-slider')[0];
+  assert.strictEqual(pitch.value, '-0.01');
+  assert.strictEqual(pitch.step, '0.01');
+  assert.strictEqual(slider.step, '0.1');
+  assert.strictEqual(slider.min, '-12');
+  assert.strictEqual(slider.max, '12');
+  assert.strictEqual(slider.type, 'range');
+  slider.value = '2.4';
+  slider.dispatchEvent(makeEvent('input'));
+  assert.strictEqual(pitch.value, '2.4');
+  assert.deepStrictEqual(calls.patch, []);
+  slider.dispatchEvent(makeEvent('change'));
+  pitch.value = '-0.03';
+  pitch.dispatchEvent(makeEvent('change'));
+  assert.deepStrictEqual(calls.patch, [
+    { id: 'a', patch: { semitones: 2.4 } },
+    { id: 'a', patch: { semitones: -0.03 } },
+  ]);
+  assert.strictEqual(pitch.value, '-0.03');
+  view.setSelected('b');
+  assert.strictEqual(pitch.value, '0.13');
+});
+
+function speedSelectOf(doc) {
+  return doc.querySelectorAll('[aria-label="mix.speedMode"]')[0];
+}
+
+test('变速：切换锁定时保留成片长度，小节／格与秒数各回传独立 patch', () => {
+  const layout = twoSegLayout();
+  const grid = { barDur: 2, cellDur: 0.25, resolution: 8 };
+  const items = [{ id: 'a', speedGrid: grid }, { id: 'b' }];
+  const events = [];
+  const { doc, view } = makeView({ layout, items, onPatch: (id, patch) => {
+    events.push({ id, patch });
+    const item = items.find((i) => i.id === id);
+    Object.assign(item, patch, { speedMode: 'speed' in patch ? 'speed' : 'targetBars' in patch ? 'music' : 'time' });
+    view.setData(layout, items);
+  } });
+  const select = speedSelectOf(doc);
+  const edit = (field, value) => {
+    const input = inputOf(doc, field);
+    input.value = value;
+    input.dispatchEvent(makeEvent('change'));
+  };
+  const mode = (value) => {
+    select.value = value;
+    select.dispatchEvent(makeEvent('change'));
+  };
+  assert.strictEqual(inputOf(doc, 'speed').value, '1');
+  assert.strictEqual(inputOf(doc, 'speed').min, '0.5');
+  assert.strictEqual(inputOf(doc, 'speed').max, '2');
+  edit('speed', '3');
+  assert.strictEqual(inputOf(doc, 'speed').value, '2');
+  mode('time');
+  assert.strictEqual(inputOf(doc, 'targetDurationSec').value, '5'); // 整段 5 s，不是 body 的 4.975 s
+  edit('targetDurationSec', '4.125');
+  mode('music');
+  assert.strictEqual(inputOf(doc, 'targetBars').value, '2');
+  assert.strictEqual(inputOf(doc, 'targetCells').value, '0.5');
+  edit('targetCells', '1.25');
+  assert.deepStrictEqual(events, [
+    { id: 'a', patch: { speed: 2 } },
+    { id: 'a', patch: { targetDurationSec: 5 } },
+    { id: 'a', patch: { targetDurationSec: 4.125 } },
+    { id: 'a', patch: { targetBars: 2, targetCells: 0.5 } },
+    { id: 'a', patch: { targetBars: 2, targetCells: 1.25 } },
+  ]);
+  edit('targetCells', '-1');
+  assert.strictEqual(events.length, 5);
+  assert.strictEqual(inputOf(doc, 'targetCells').value, '1.25');
+  view.setSelected('b');
+  assert.strictEqual(select.childNodes[2].disabled, true);
+  mode('music');
+  assert.strictEqual(select.value, 'speed');
+  assert.strictEqual(events.length, 5);
+  edit('speed', '0');
+  edit('speed', 'Infinity');
+  edit('speed', '');
+  assert.strictEqual(inputOf(doc, 'speed').value, '1');
+  assert.strictEqual(events.length, 5);
+});
+
+test('绝对时长被宿主夹取时，即使仍有焦点也回填实际目标', () => {
+  const layout = twoSegLayout();
+  const items = [{ id: 'a', speedMode: 'time', targetDurationSec: 5 }, { id: 'b' }];
+  const { view, doc } = makeView({ layout, items, onPatch(id, patch) {
+    assert.strictEqual(id, 'a');
+    assert.deepStrictEqual(patch, { targetDurationSec: 0.1 });
+    items[0].targetDurationSec = 2.5;
+    items[0].speed = 2;
+    view.setData(layout, items);
+  } });
+  const input = inputOf(doc, 'targetDurationSec');
+  input.focus();
+  input.value = '0.1';
+  input.dispatchEvent(makeEvent('change'));
+  assert.strictEqual(doc.activeElement, input);
+  assert.strictEqual(input.value, '2.5');
+  assert.ok(input.classList.contains('mv-invalid'));
+});
+
+test('变速：音乐网格丢失时显示最近有效秒数，静音片段只编辑秒数', () => {
+  const items = [{ id: 'a', speedMode: 'music', targetBars: 2, targetCells: 0.25,
+    targetDurationSec: 4.0625, speed: 1.23 }, { id: 'b', silent: true }];
+  const { view, doc, calls } = makeView({ items });
+  const select = speedSelectOf(doc);
+  assert.strictEqual(select.value, 'music');
+  assert.strictEqual(select.childNodes[2].disabled, true);
+  assert.strictEqual(inputOf(doc, 'targetDurationSec').value, '4.0625');
+  assert.strictEqual(inputOf(doc, 'targetDurationSec').disabled, false);
+  assert.deepStrictEqual(calls.patch, []);
+  items[0].speedGrid = { barDur: 2, cellDur: 0.25 };
+  view.setItems(items);
+  assert.strictEqual(inputOf(doc, 'targetCells').value, '0.25');
+  assert.strictEqual(inputOf(doc, 'targetCells').disabled, false);
+  view.setSelected('b');
+  assert.strictEqual(select.disabled, true);
+  assert.strictEqual(select.hidden, true);
+  assert.strictEqual(doc.querySelectorAll('.mv-pitch-slider')[0].disabled, true);
+  const duration = inputOf(doc, 'targetDurationSec');
+  assert.strictEqual(duration.getAttribute('aria-label'), 'mix.silentDuration');
+  assert.strictEqual(duration.value, '5');
+  duration.value = '3.2';
+  duration.dispatchEvent(makeEvent('change'));
+  assert.deepStrictEqual(calls.patch, [{ id: 'b', patch: { targetDurationSec: 3.2 } }]);
 });
 
 test('接缝：继承显示布局实际值并标注，显式设置后回传 joinInMs（0 为硬切）', () => {

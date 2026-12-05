@@ -37,7 +37,7 @@
       return;
     }
     if (typeof importScripts !== 'function') fail('导出依赖未加载');
-    importScripts('musicTime.js', 'analysis.js', 'clipDsp.js', 'fadeCurve.js', 'export.js', 'loudness.js', 'metadata.js', 'zip.js', 'tracks.js');
+    importScripts('musicTime.js', 'analysis.js', '../lib/signalsmithStretch.js', 'clipDsp.js', 'fadeCurve.js', 'export.js', 'loudness.js', 'metadata.js', 'zip.js', 'tracks.js');
     if (typeof lamejs === 'undefined') {
       // lame.min.js 只认 window：仅在本作用域临时把 window 指向全局对象，取到 lamejs 后立即撤销
       const had = Object.prototype.hasOwnProperty.call(self, 'window');
@@ -68,7 +68,7 @@
   /** 共享片段布局渲染为逐声道数组（轨道增益/静音/独听由 renderChannels 施加）。 */
   function renderChannelsOf(payload, parts, crossfadeSamples) {
     const list = trackList(payload);
-    const impl = { renderMix: MC.renderMix2 || MC.renderMix, layoutMix: MC.layoutMix };
+    const impl = { renderMix: MC.renderMix2 || MC.renderMix, renderMixChannels: MC.renderMixChannels, layoutMix: MC.layoutMix };
     if (typeof MC.renderChannels !== 'function') return [impl.renderMix(list[0].channels[0], parts, crossfadeSamples, payload.sampleRate)];
     return MC.renderChannels(list, parts, crossfadeSamples, payload.sampleRate, impl).channels;
   }

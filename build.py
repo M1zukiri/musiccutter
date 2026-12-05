@@ -35,6 +35,8 @@ WORKER_PLACEHOLDER = "const ANALYSIS_WORKER_SOURCE = '__ANALYSIS_WORKER__';"
 # 导出 Worker = 音频管线依赖（顺序同 audioWorker.js 的 importScripts）+ 内嵌 lamejs
 AUDIO_WORKER_PARTS = ("musicTime.js", "analysis.js", "tracks.js", "clipDsp.js", "fadeCurve.js", "export.js", "loudness.js", "metadata.js", "zip.js")
 AUDIO_LAME = ROOT / "lib" / "lame.min.js"
+STRETCH = ROOT / "lib" / "signalsmithStretch.js"
+STRETCH_LICENSE = ROOT / "lib" / "signalsmithStretch.LICENSE.txt"
 AUDIO_WORKER_PLACEHOLDER = "const AUDIO_WORKER_SOURCE = '__AUDIO_WORKER__';"
 # 品牌素材（页头 / favicon / apple touch）：构建时内嵌为 data URI，单文件离线可用
 ASSET_RE = re.compile(r'(src|href)="(assets/logo/[^"]+)"')
@@ -84,7 +86,7 @@ def worker_source() -> str:
 
 def audio_worker_source() -> str:
     """拼接导出 Worker 源码：依赖模块 + 内嵌 lamejs + audioWorker.js。"""
-    parts = []
+    parts = [STRETCH.read_text(encoding="utf-8")]
     for name in AUDIO_WORKER_PARTS:
         path = ROOT / "src" / name
         if not path.exists():
@@ -156,6 +158,8 @@ def main() -> None:
         return f"<script>\n{code}\n</script>"
 
     out = SCRIPT_RE.sub(replace, html)
+    stretch_license = STRETCH_LICENSE.read_text(encoding="utf-8").replace("-->", "--&gt;")
+    out = out.replace("</head>", f"<!--\n{stretch_license}\n-->\n</head>", 1)
 
     # 品牌素材内嵌（页头 logo / favicon / apple touch）：构建后不得留相对路径
     out = embed_assets(out)

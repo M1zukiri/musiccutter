@@ -181,3 +181,19 @@ test('renderChannels: 空片段返回等长声道的零数组', () => {
   assert.equal(out.totalSamples, 0);
   assert.equal(out.channels[0].length, 0);
 });
+
+test('立体声变速在每段共用一次 DSP，输出声道与布局样本数一致', (t) => {
+  const dsp = require('../src/clipDsp.js');
+  const calls = [];
+  t.mock.method(dsp, 'processClipChannels', (channels, sr, opts) => {
+    calls.push([channels.map(c => c.length), opts.outputLength]);
+    return channels.map(c => new Float32Array(opts.outputLength).fill(c[0]));
+  });
+  const source = track([new Float32Array(1000).fill(0.25), new Float32Array(1000).fill(-0.25)]);
+  const parts = [{ start: 0, end: 1000, speed: 2 }];
+  const impl = { renderMix: E.renderMix2, renderMixChannels: E.renderMixChannels, layoutMix: E.layoutMix };
+  const mix = T.renderChannels([source], parts, 0, 1000, impl);
+  assert.deepEqual(calls, [[[1000, 1000], 500]]);
+  assert.equal(mix.totalSamples, 500);
+  assert.deepEqual(mix.channels.map(c => [c.length, c[499]]), [[500, 0.25], [500, -0.25]]);
+});

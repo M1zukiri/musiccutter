@@ -10,12 +10,12 @@
  */
 (function (global, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('./export.js'));
   } else {
     global.MC = global.MC || {};
-    Object.assign(global.MC, factory());
+    Object.assign(global.MC, factory(global.MC));
   }
-})(typeof self !== 'undefined' ? self : this, function () {
+})(typeof self !== 'undefined' ? self : this, function (mix) {
   'use strict';
 
   const AUDIO_CODEC = 'mp4a.40.2';
@@ -243,29 +243,32 @@
     return Math.max(1, Math.round(padUs / frameStepUs));
   }
 
-  /**
-   * 视频输出时间轴：与音频布局同一组样本 / 接缝。每个源段贡献 end−start−overlap，
-   * 重叠部分不重复计入输出时长（音频 mix 已扣）。没有 layout 时退回旧语义（不扣）。
-   */
+  /** 视频取各段的成片可视区间；旧布局没有可视坐标时按旧重叠规则。 */
   function videoTimeline(parts, layout, sampleRate) {
     const spans = layout && Array.isArray(layout.spans) ? layout.spans : null;
     if (spans && spans.length !== (parts || []).length) {
       throw new Error('视频时间轴与音频布局段数不一致');
     }
+    const toUs = (n) => Math.round(n / sampleRate * 1e6);
     let cursor = 0;
     return (parts || []).map((p, i) => {
-      const at = spans ? spans[i].at : cursor;
-      cursor = at + p.end - p.start;
-      const stop = spans && spans[i + 1] ? spans[i + 1].at : cursor;
-      return { startUs: Math.round(p.start / sampleRate * 1e6), atUs: Math.round(at / sampleRate * 1e6),
-        stopUs: Math.round(stop / sampleRate * 1e6), silent: !!p.silent };
+      const span = spans && spans[i];
+      const outputLength = span?.visLen ?? mix.partOutputLength(p);
+      const ratio = mix.partSourceRatio(p, outputLength);
+      const at = span?.visAt ?? span?.at ?? cursor;
+      cursor = at + outputLength;
+      const stop = span?.visAt == null && spans?.[i + 1] ? spans[i + 1].at : cursor;
+      const startUs = toUs(p.start), atUs = toUs(at), stopUs = toUs(stop);
+      const endUs = ratio === 1 ? startUs + stopUs - atUs : toUs(p.start + (stop - at) * ratio);
+      return { startUs, endUs, atUs, stopUs, ratio, silent: !!p.silent };
     });
   }
 
-  // 帧覆盖切点时从切点开始显示。重叠区自进入段起点起归进入段。
+  // 帧覆盖切点时从切点开始显示；用源时钟判定覆盖，再换算成片时间戳。
   function framePlacement(w, startUs, durationUs) {
-    const t = w.atUs + startUs - w.startUs;
-    return !w.silent && t < w.stopUs && t + durationUs > w.atUs ? Math.max(t, w.atUs) : null;
+    if (w.silent || startUs >= w.endUs || startUs + durationUs <= w.startUs) return null;
+    const t = w.atUs + Math.round((startUs - w.startUs) / w.ratio);
+    return t < w.stopUs ? Math.max(t, w.atUs) : null;
   }
 
   /**
@@ -302,8 +305,7 @@
     const scale = computeVideoScale(src.width, src.height, maxWidth, maxHeight);
     const scaled = scale.w !== src.width || scale.h !== src.height;
     const srcFps = estimateFps(src.samples, src.timescale);
-    const interval = frameKeepInterval(srcFps, framerate);
-    const frameStepUs = Math.max(1, Math.round(interval * 1e6 / srcFps)); // 输出帧时间戳间隔（微秒）
+    const sourceFrameUs = Math.max(1, Math.round(1e6 / srcFps));
 
     // 3. mp4-muxer 输出容器
     const mixChannels = Array.isArray(mix) ? mix : [mix];
@@ -405,12 +407,12 @@
       finishFrame(t);
       pending = new VideoFrame(image, { timestamp: t });
     }
-    let active, count;
+    let active, count, keepInterval;
     const decoder = new VideoDecoder({
       output(frame) {
         try {
-          const t = framePlacement(active, frame.timestamp, frame.duration || frameStepUs);
-          if (t == null || count++ % interval !== 0) return;
+          const t = framePlacement(active, frame.timestamp, frame.duration || sourceFrameUs);
+          if (t == null || count++ % keepInterval !== 0) return;
           let image = frame;
           if (scaled) {
             ensureScaleCanvas(scale.w, scale.h).drawImage(frame, 0, 0, scale.w, scale.h);
@@ -426,6 +428,7 @@
       decoder.configure({ codec: src.codec, codedWidth: src.width, codedHeight: src.height, description: src.description });
       for (let j = 0; j < windows.length; j++) {
         active = windows[j]; count = 0;
+        keepInterval = frameKeepInterval(srcFps * active.ratio, framerate);
         if (active.stopUs <= active.atUs) continue;
         if (!pending && active.silent) {
           const ctx = ensureScaleCanvas(scale.w, scale.h);
@@ -433,9 +436,8 @@
           put(scaleCanvas, 0);
         }
         if (!active.silent) {
-          const end = active.startUs + active.stopUs - active.atUs;
           for (const g of groups) {
-            if (g.hi <= active.startUs || g.lo >= end) continue;
+            if (g.hi <= active.startUs || g.lo >= active.endUs) continue;
             for (let i = g.from; i < g.to; i++) {
               const smp = src.samples[i];
               decoder.decode(new EncodedVideoChunk({ type: smp.is_sync ? 'key' : 'delta',

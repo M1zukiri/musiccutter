@@ -124,13 +124,27 @@
     };
   }
 
+  function partSpeed(part) {
+    return !part.silent && Number.isFinite(part.speed) && part.speed > 0 ? part.speed : 1;
+  }
+
+  function partOutputLength(part) {
+    const speed = partSpeed(part);
+    const len = Math.max(0, part.end - part.start) || 0;
+    return speed === 1 ? Math.floor(len) : Math.round(len / speed);
+  }
+
+  function partSourceRatio(part, outputLength) {
+    return partSpeed(part) === 1 || outputLength <= 0 ? 1 : (part.end - part.start) / outputLength;
+  }
+
   /** 布局与渲染共用的内部形式：spans 保留 part 引用，供第二遍写入。 */
   function computeMixLayout(parts, crossfadeSamples) {
     const spans = [];
     let totalSamples = 0;
     for (const p of parts) {
       if (!(p.end > p.start)) continue;
-      const len = Math.floor(p.end - p.start) || 0; // NaN 段长按 0 处理，与 Float32Array 构造一致
+      const len = partOutputLength(p);
       let overlap = 0;
       if (spans.length > 0) {
         const join = p.joinSamples == null ? crossfadeSamples : p.joinSamples;
@@ -188,7 +202,7 @@
     const list = [];
     for (const p of parts) if (p.end > p.start) list.push(p);
     const n = list.length;
-    const lens = list.map((p) => Math.floor(p.end - p.start) || 0);
+    const lens = list.map(partOutputLength);
     const fallback = Math.max(0, Number.isFinite(crossfadeSamples) ? crossfadeSamples : 0);
     function want(v) {
       const raw = v == null ? fallback : v;
@@ -224,7 +238,7 @@
     for (let i = 0; i < n; i++) {
       const len = lens[i] - tIns[i] - tOuts[i];
       // visAt / visLen 是该段在成片尺上的真实可视区间：左侧接缝块的「进入段半边」属于本段，
-      // 右侧接缝块的「前段半边」也属于本段，因此长度恰为原始段长 T。
+      // 右侧接缝块的「前段半边」也属于本段，因此长度恰为成片段长 T。
       spans.push({
         part: list[i], at: cursor, len: len, seamIn: tIns[i], seamOut: tOuts[i],
         visAt: cursor - tIns[i], visLen: lens[i],
@@ -239,12 +253,16 @@
         {
           const a1 = list[i].end;
           const b0 = list[i + 1].start;
+          const ratioA = partSourceRatio(list[i], lens[i]);
+          const ratioB = partSourceRatio(list[i + 1], lens[i + 1]);
+          const overlap = overlapSamples(a1 - tA * ratioA, a1 + tB * ratioA,
+            b0 - tA * ratioB, b0 + tB * ratioB);
           // 接缝策略属于进入段：equal 强制等幅（同源不染色）、power 强制等功率、auto 按区间重合度
           const mode = list[i + 1].joinMode;
           const r = total > 0
             ? (mode === 'equal' ? 1
               : mode === 'power' ? 0
-                : overlapSamples(a1 - tA, a1 + tB, b0 - tA, b0 + tB) / total)
+                : overlap / (total * Math.max(ratioA, ratioB)))
             : 0;
           seams.push({ at: cursor, len: total, tA: tA, tB: tB, r: r, prev: i, next: i + 1 });
           cursor += total;
@@ -253,26 +271,44 @@
     }
     return { totalSamples: cursor, spans: spans, seams: seams };
   }
-  /** 单段完整输出：素材 [a0−t_in, a1+t_out) 越界补零，再施加边缘淡化。 */
-  function buildSeamSegment(pcm, span, sampleRate) {
+  /** 读取源区间，越界部分补零。 */
+  function readSource(pcm, from, length, to = from + length) {
+    const seg = new Float32Array(length);
+    const s0 = Math.max(0, Math.min(pcm.length, from));
+    const s1 = Math.max(0, Math.min(pcm.length, to));
+    if (s1 > s0) seg.set(pcm.subarray(s0, s1), s0 - from);
+    return seg;
+  }
+
+  function processSegment(channels, part, sampleRate, outputLength) {
+    const opts = {
+      semitones: Number(part.semitones) || 0,
+      gainDb: Number(part.gainDb) || 0,
+      lowDb: Number(part.lowDb) || 0,
+      highDb: Number(part.highDb) || 0,
+      speed: partSpeed(part),
+      outputLength,
+    };
+    if (opts.speed === 1 && !opts.semitones && !opts.gainDb && !opts.lowDb && !opts.highDb) return channels;
+    const rendered = channels.length === 1
+      ? [clipDsp.processClip(channels[0], sampleRate, opts)]
+      : clipDsp.processClipChannels(channels, sampleRate, opts);
+    if (rendered.some(ch => ch.length !== outputLength)) throw new Error('片段渲染长度与成片布局不一致');
+    return rendered;
+  }
+
+  /** 完整成片段及其前后延伸：按源样本 / 成片样本比率换算区间，再对成片施加淡化。 */
+  function buildSeamSegment(channels, span, lead, tail, sampleRate) {
     const p = span.part;
-    // body 只占 T−t_in−t_out；输出里还要在两侧接缝块各播 2t，所以素材要延伸到 a0−t_in .. a1+t_out
-    const len = span.len + 2 * span.seamIn + 2 * span.seamOut;
-    let seg = new Float32Array(len);
-    if (!p.silent && len > 0) {
-      const from = p.start - span.seamIn;
-      const s0 = Math.max(0, Math.min(pcm.length, from));
-      const s1 = Math.max(0, Math.min(pcm.length, from + len));
-      if (s1 > s0) seg.set(pcm.subarray(s0, s1), s0 - from);
-      const semitones = Number(p.semitones) || 0;
-      const gain = Number(p.gainDb) || 0;
-      const low = Number(p.lowDb) || 0;
-      const high = Number(p.highDb) || 0;
-      if ((semitones !== 0 || gain !== 0 || low !== 0 || high !== 0) && clipDsp && typeof clipDsp.processClip === 'function') {
-        seg = clipDsp.processClip(seg, sampleRate, { semitones: semitones, gainDb: gain, lowDb: low, highDb: high });
-      }
-    }
-    return applyFades(seg, p.fadeIn || 0, p.fadeOut || 0, p.fadeInCurve, p.fadeOutCurve);
+    const len = span.visLen + lead + tail;
+    if (p.silent || len === 0) return channels.map(() => new Float32Array(len));
+    const ratio = partSourceRatio(p, span.visLen);
+    const before = Math.round(lead * ratio);
+    const after = Math.round(tail * ratio);
+    const sourceLength = partSpeed(p) === 1 ? len : p.end - p.start + before + after;
+    const source = channels.map(pcm => readSource(pcm, p.start - before, sourceLength));
+    const rendered = processSegment(source, p, sampleRate, len);
+    return rendered.map(seg => applyFades(seg, p.fadeIn || 0, p.fadeOut || 0, p.fadeInCurve, p.fadeOutCurve));
   }
 
   /**
@@ -285,37 +321,36 @@
    * @returns {Float32Array}
    */
   function renderMix2(pcm, parts, crossfadeSamples, sampleRate) {
+    return renderMixChannels([pcm], parts, crossfadeSamples, sampleRate)[0];
+  }
+
+  function renderMixChannels(channels, parts, crossfadeSamples, sampleRate) {
     const layout = computeMixLayout2(parts, crossfadeSamples);
-    if (layout.spans.length === 0) return new Float32Array(0);
-    const out = new Float32Array(layout.totalSamples);
-    const fulls = layout.spans.map((s) => buildSeamSegment(pcm, s, sampleRate));
+    const out = channels.map(() => new Float32Array(layout.totalSamples));
+    const fulls = layout.spans.map((s, i) => {
+      const lead = layout.seams[i - 1]?.tA || 0;
+      const tail = layout.seams[i]?.tB || 0;
+      return { lead, channels: buildSeamSegment(channels, s, lead, tail, sampleRate) };
+    });
     for (let i = 0; i < layout.spans.length; i++) {
       const s = layout.spans[i];
-      // full 的 [0,2t_in) 是接缝块的 B 侧（前导），body 从 2t_in 起
-      out.set(fulls[i].subarray(2 * s.seamIn, 2 * s.seamIn + s.len), s.at);
+      const full = fulls[i];
+      const bodyStart = full.lead + s.seamIn;
+      for (let c = 0; c < channels.length; c++) {
+        out[c].set(full.channels[c].subarray(bodyStart, bodyStart + s.len), s.at);
+      }
     }
     for (const seam of layout.seams) {
-      const a = fulls[seam.prev];
-      const b = fulls[seam.next];
-      const sa = layout.spans[seam.prev];
-      const sb = layout.spans[seam.next];
-      const ta = sa.len + sa.seamIn + sa.seamOut; // 本段原始样本长
-      const tA = seam.tA;
-      const tB = seam.tB;
-      const total = seam.len;
-      for (let j = 0; j < total; j++) {
-        const g = seamGains(j / total, seam.r);
-        const first = j < tA;
-        const rel = first ? j : j - tA;
-        // A 前半播本段尾部 [a1−tA, a1)，后半播后置延伸 [a1, a1+tB)
-        const aIdx = first ? ta - tA + sa.seamIn + rel : ta + sa.seamIn + rel;
-        // B 前半播前置延伸 [b0−tA, b0)，后半播本段头部 [b0, b0+tB)
-        const bIdx = first ? sb.seamIn - tA + rel : sb.seamIn + rel;
-        const va = aIdx >= 0 && aIdx < a.length ? a[aIdx] : 0;
-        const vb = bIdx >= 0 && bIdx < b.length ? b[bIdx] : 0;
-        out[seam.at + j] = g.a * va + g.b * vb;
+      const a = fulls[seam.prev], b = fulls[seam.next];
+      const aStart = a.lead + layout.spans[seam.prev].visLen - seam.tA;
+      for (let j = 0; j < seam.len; j++) {
+        const g = seamGains(j / seam.len, seam.r);
+        for (let c = 0; c < channels.length; c++) {
+          out[c][seam.at + j] = g.a * a.channels[c][aStart + j] + g.b * b.channels[c][j];
+        }
       }
-    }    return out;
+    }
+    return out;
   }
 
   /**
@@ -341,20 +376,8 @@
     const out = new Float32Array(layout.totalSamples);
     for (const s of layout.spans) {
       const p = s.part;
-      let seg = new Float32Array(s.len);
-      if (!p.silent) {
-        // 与原曲 [0, pcm.length] 的重叠部分填充；越界区保持零（绝对区间语义）
-        const s0 = Math.max(0, Math.min(pcm.length, p.start));
-        const s1 = Math.max(0, Math.min(pcm.length, p.end));
-        if (s1 > s0) seg.set(pcm.subarray(s0, s1), s0 - p.start);
-        const semitones = Number(p.semitones) || 0;
-        const gain = Number(p.gainDb) || 0;
-        const low = Number(p.lowDb) || 0;
-        const high = Number(p.highDb) || 0;
-        if ((semitones !== 0 || gain !== 0 || low !== 0 || high !== 0) && clipDsp && typeof clipDsp.processClip === 'function') {
-          seg = clipDsp.processClip(seg, sampleRate, { semitones: semitones, gainDb: gain, lowDb: low, highDb: high });
-        }
-      }
+      const seg = p.silent || s.len === 0 ? new Float32Array(s.len) : processSegment(
+        [readSource(pcm, p.start, partSpeed(p) === 1 ? s.len : p.end - p.start, p.end)], p, sampleRate, s.len)[0];
       const faded = applyFades(seg, p.fadeIn || 0, p.fadeOut || 0, p.fadeInCurve, p.fadeOutCurve);
       if (s.overlap > 0) {
         out.set(faded.subarray(s.overlap), s.at + s.overlap);
@@ -565,10 +588,13 @@
     applyFades,
     crossfadeConcat,
     layoutMix,
+    partOutputLength,
+    partSourceRatio,
     renderMix,
     seamGains,
     computeMixLayout2,
     renderMix2,
+    renderMixChannels,
     encodeWav,
     encodeMp3,
     peakNormalize,

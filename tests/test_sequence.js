@@ -305,3 +305,37 @@ test('validItems: 全无效返回空，部分越界与静音段按既有语义�
   ], 4), []);
   assert.equal(S.validItems([{ silent: true, durationSec: 1 }], 4).length, 1);
 });
+
+test('变速：倍速与时长两种锁定、夹取与源区间不变', () => {
+  const item = {startTime: 2, endTime: 10};
+  assert.ok(S.patchItemSpeed(item, {speed: 1.25}, null));
+  assert.equal(S.itemDuration(item), 6.4);
+  assert.equal(S.itemToPart(item, 1000).speed, 1.25);
+  assert.equal(S.itemToPart(item, 1000).start, 2000);
+  item.endTime = 12;
+  S.syncItemSpeed(item, null);
+  assert.equal(S.itemDuration(item), 8);
+  assert.ok(S.patchItemSpeed(item, {targetDurationSec: 6}, null));
+  item.endTime = 11;
+  S.syncItemSpeed(item, null);
+  assert.equal(item.speed, 1.5);
+  assert.equal(S.itemDuration(item), 6);
+  assert.ok(S.patchItemSpeed(item, {targetDurationSec: 1}, null));
+  assert.equal(item.speed, 2);
+  assert.equal(item.targetDurationSec, 4.5);
+  assert.equal(S.patchItemSpeed(item, {speed: NaN}, null), false);
+});
+
+test('变速：音乐长度锁定、跨网格回退至绝对长度', () => {
+  const item = {startTime: 0, endTime: 4};
+  const segment = {startTime: 0, endTime: 8, bpm: 120, barDur: 2, beatsPerBar: 4, beatUnit: 4, resolution: 4};
+  const g = {segments: [segment]};
+  assert.deepEqual(S.speedMusicContext(item, g), {barDur: 2, cellDur: 0.5, resolution: 4});
+  assert.ok(S.patchItemSpeed(item, {targetBars: 1, targetCells: 2}, g));
+  assert.equal(S.itemDuration(item), 3);
+  const changed = {segments: [{...segment, startTime: 0, endTime: 2}, {...segment, startTime: 2, bpm: 90}]};
+  assert.equal(S.speedMusicContext(item, changed), null);
+  S.syncItemSpeed(item, changed);
+  assert.equal(S.itemDuration(item), 3);
+  assert.equal(S.patchItemSpeed(item, {targetBars: 2, targetCells: 0}, changed), false);
+});

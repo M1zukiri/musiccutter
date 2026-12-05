@@ -138,6 +138,17 @@ test('renderMix2: 相邻剪辑（b0=a1）在 r=1 下拼回原曲连续音频', (
   }
 });
 
+for (const [tA, tB] of [[0, 10], [10, 0]]) {
+  test(`renderMix2: 不对称接缝 ${tA}/${tB} 仍可连续拼回原曲`, () => {
+    const pcm = Float32Array.from({ length: 160 }, (_, i) => (i + 1) / 256);
+    const parts = [
+      { start: 10, end: 80, joinOutSamples: tA },
+      { start: 80, end: 150, joinInSamples: tB },
+    ];
+    assert.deepEqual(E.renderMix2(pcm, parts, 0, 1000), pcm.subarray(10, 150));
+  });
+}
+
 test('renderMix2: 不相邻两段，接缝块两端各归一侧、中点为等功率和', () => {
   const pcm = new Float32Array(4000);
   pcm.fill(0.25, 1000, 1500); // A 区间 [1000,1400) + 后随 100 样本
@@ -206,4 +217,33 @@ test('computeMixLayout2: joinMode 强制等幅 / 等功率 / 自适应', () => {
     { start: 1900, end: 3900 },
   ], 150);
   assert.ok(auto.seams[0].r > 0 && auto.seams[0].r < 1, 'auto 按重合度落在 (0,1)');
+});
+test('变速布局使用各片段成片长度，接缝不扣时长且静音忽略倍速', () => {
+  const parts = [{ start: 1000, end: 5000, speed: 2, joinOutSamples: 200 },
+    { start: 5200, end: 6201, speed: 0.75, joinInSamples: 100 },
+    { start: 0, end: 300, silent: true, speed: 2, joinInSamples: 0 }];
+  const layout = E.layoutMix(parts, 0);
+  assert.deepEqual(layout.spans.map(({ visAt, visLen }) => [visAt, visLen]), [[0, 2000], [2000, 1335], [3335, 300]]);
+  assert.deepEqual(layout.seams.map(({ tA, tB }) => [tA, tB]), [[200, 100], [0, 0]]);
+  assert.equal(layout.totalSamples, 3635);
+  assert.equal(parts[0].end, 5000);
+});
+
+test('变速接缝按源/成片比例取延伸，淡化在 DSP 输出后应用', (t) => {
+  const dsp = require('../src/clipDsp.js');
+  const calls = [];
+  t.mock.method(dsp, 'processClip', (pcm, sr, opts) => {
+    calls.push([pcm.length, pcm[0], pcm[pcm.length - 1], opts.speed, opts.outputLength]);
+    return new Float32Array(opts.outputLength).fill(1);
+  });
+  const pcm = Float32Array.from({ length: 9000 }, (_, i) => i);
+  const parts = [{ start: 1000, end: 5000, speed: 2, fadeIn: 200, joinOutSamples: 200 },
+    { start: 6500, end: 7000, speed: 0.5, joinInSamples: 100 }];
+  const mix = E.renderMix2(pcm, parts, 0, 1000);
+  assert.deepEqual(calls, [[4200, 1000, 5199, 2, 2100], [600, 6400, 6999, 0.5, 1200]]);
+  assert.equal(mix.length, 3000);
+  assert.ok(mix[0] < mix[99]);
+  assert.ok(mix[99] < mix[199]);
+  assert.equal(mix[199], 1);
+  assert.equal(mix[200], 1);
 });

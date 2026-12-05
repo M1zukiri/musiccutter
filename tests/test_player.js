@@ -122,6 +122,7 @@ function makePlayer(overrides) {
         : {
           start: Math.round(it.startTime * rate),
           end: Math.round(it.endTime * rate),
+          speed: it.speed,
           joinSamples: join,
           gainDb: it.gainDb || 0,
           lowDb: it.lowDb || 0,
@@ -134,8 +135,9 @@ function makePlayer(overrides) {
   const player = createPlayer({
     state,
     sequence: seq,
-    renderMix: () => {
+    renderMix: (...args) => {
       counters.renderMix++;
+      if (o.renderMix) return o.renderMix(...args);
       const total = seq.totalDuration(state.sequence);
       return new Float32Array(Math.max(1, Math.round(total * state.sampleRate)));
     },
@@ -660,4 +662,27 @@ test('多轨：拼接缓冲保留两个声道，试听区间同样逐声道复�
   const srcBuf = ctx.buffers[before];
   assert.equal(srcBuf.numberOfChannels, 2);
   assert.equal(srcBuf.channels[1].length, 500);
+});
+
+test('变速播放、定位与接缝试听使用同一个成片采样布局', () => {
+  const E = require('../src/export.js');
+  const { player, counters } = makePlayer({
+    layoutMix: E.layoutMix,
+    renderMix: (_pcm, parts, crossfade) => new Float32Array(E.layoutMix(parts, crossfade).totalSamples),
+    state: { sampleRate: 1000, sequence: [
+      { id: 1, startTime: 1, endTime: 5, speed: 2 },
+      { id: 2, startTime: 6, endTime: 7, speed: 0.5, joinMs: 200 },
+    ] },
+  });
+  assert.equal(player.getMixDuration(), 4);
+  assert.equal(player.getMixBuffer().length, 4000);
+  assert.equal(player.mixToOriginalTime(1.875), 4.75);
+  assert.equal(player.mixToOriginalTime(2), 6);
+  assert.equal(player.mixToOriginalTime(2.125), 6.0625);
+  assert.equal(player.mixToOriginalTime(4), 7);
+  assert.equal(player.seekMix(2.125).action, 'playing');
+  assert.equal(player.currentPlayTime(), 6.0625);
+  assert.equal(player.currentMixTime(), 2.125);
+  assert.deepEqual(player.previewMixRange(1800, 2200), { action: 'playing', start: 1800, end: 2200 });
+  assert.equal(counters.renderMix, 1);
 });

@@ -146,3 +146,24 @@ test('videoTimeline: 段数与布局 spans 不一致时拒绝，避免接缝索�
     /段数不一致/
   );
 });
+
+test('视频以音频可视区间切段、换算源帧位置与裁切边界', () => {
+  const parts = [{ start: 1000, end: 5000, speed: 2 }, { start: 6000, end: 7000, speed: 0.5 }];
+  const layout = require('../src/export.js').layoutMix(parts, 200);
+  const w = V.videoTimeline(parts, layout, 1000);
+  assert.deepEqual(w.map(v => [v.startUs, v.endUs, v.atUs, v.stopUs]), [
+    [1000000, 5000000, 0, 2000000], [6000000, 7000000, 2000000, 4000000],
+  ]);
+  assert.equal(V.framePlacement(w[0], 4900000, 40000), 1950000);
+  assert.equal(V.framePlacement(w[0], 5000000, 40000), null);
+  assert.equal(V.framePlacement(w[1], 5980000, 40000), 2000000);
+  assert.equal(V.framePlacement(w[1], 6250000, 40000), 2500000);
+  assert.equal(V.framePlacement(w[1], 6990000, 40000), 3980000);
+});
+
+test('视频无显式布局时仍按取整后的音频样本比率换算', () => {
+  const w = V.videoTimeline([{ start: 0, end: 5, speed: 2 }], null, 1000)[0];
+  assert.equal(w.stopUs, 3000);
+  assert.equal(w.endUs, 5000);
+  assert.equal(V.framePlacement(w, 2500, 1000), 1500);
+});
