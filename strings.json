@@ -499,6 +499,8 @@
     "gain": "片段增益",
     "low": "低架 EQ",
     "high": "高架 EQ",
+    "pitch": "片段变调",
+    "stUnit": "半音",
     "fadeIn": "淡入",
     "fadeOut": "淡出",
     "sourceBars": "源小节",

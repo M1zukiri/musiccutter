@@ -264,11 +264,12 @@
       const s0 = Math.max(0, Math.min(pcm.length, from));
       const s1 = Math.max(0, Math.min(pcm.length, from + len));
       if (s1 > s0) seg.set(pcm.subarray(s0, s1), s0 - from);
+      const semitones = Number(p.semitones) || 0;
       const gain = Number(p.gainDb) || 0;
       const low = Number(p.lowDb) || 0;
       const high = Number(p.highDb) || 0;
-      if ((gain !== 0 || low !== 0 || high !== 0) && clipDsp && typeof clipDsp.processClip === 'function') {
-        seg = clipDsp.processClip(seg, sampleRate, { gainDb: gain, lowDb: low, highDb: high });
+      if ((semitones !== 0 || gain !== 0 || low !== 0 || high !== 0) && clipDsp && typeof clipDsp.processClip === 'function') {
+        seg = clipDsp.processClip(seg, sampleRate, { semitones: semitones, gainDb: gain, lowDb: low, highDb: high });
       }
     }
     return applyFades(seg, p.fadeIn || 0, p.fadeOut || 0, p.fadeInCurve, p.fadeOutCurve);
@@ -346,11 +347,12 @@
         const s0 = Math.max(0, Math.min(pcm.length, p.start));
         const s1 = Math.max(0, Math.min(pcm.length, p.end));
         if (s1 > s0) seg.set(pcm.subarray(s0, s1), s0 - p.start);
+        const semitones = Number(p.semitones) || 0;
         const gain = Number(p.gainDb) || 0;
         const low = Number(p.lowDb) || 0;
         const high = Number(p.highDb) || 0;
-        if ((gain !== 0 || low !== 0 || high !== 0) && clipDsp && typeof clipDsp.processClip === 'function') {
-          seg = clipDsp.processClip(seg, sampleRate, { gainDb: gain, lowDb: low, highDb: high });
+        if ((semitones !== 0 || gain !== 0 || low !== 0 || high !== 0) && clipDsp && typeof clipDsp.processClip === 'function') {
+          seg = clipDsp.processClip(seg, sampleRate, { semitones: semitones, gainDb: gain, lowDb: low, highDb: high });
         }
       }
       const faded = applyFades(seg, p.fadeIn || 0, p.fadeOut || 0, p.fadeInCurve, p.fadeOutCurve);

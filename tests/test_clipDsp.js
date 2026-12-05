@@ -1,14 +1,15 @@
 /**
- * test_clipDsp.js — 片段增益与低 / 高架 EQ 的纯 PCM 核心测试（PR02）。
+ * test_clipDsp.js — 片段变调、增益与低 / 高架 EQ 的纯 PCM 核心测试（PR02）。
  *
- * 覆盖三框：
+ * 覆盖四框：
  * - unit：多频正弦、直流、极短段、浮点有限；
  * - live：离线 fixture 的逐频段增益对照（48 kHz，Q = 1/√2）；
+ * - pitch：变调的频率准确度、时长保持、幅度保持、旁路与夹取；
  * - perf：全旁路返回原对象，不复制 PCM。
  */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { processClip, clipDspSpec } = require('../src/clipDsp.js');
+const { pitchShift, processClip, clipDspSpec } = require('../src/clipDsp.js');
 
 const SR = 48000;
 
@@ -65,6 +66,7 @@ test('clipDspSpec: 参数范围与转折频率是产品契约', () => {
   assert.deepEqual(clipDspSpec.gainDb, { min: -24, max: 24, default: 0 });
   assert.deepEqual(clipDspSpec.lowDb, { min: -12, max: 12, default: 0, cornerHz: 200 });
   assert.deepEqual(clipDspSpec.highDb, { min: -12, max: 12, default: 0, cornerHz: 4000 });
+  assert.deepEqual(clipDspSpec.semitones, { min: -12, max: 12, default: 0, step: 1 });
   assert.ok(Math.abs(clipDspSpec.q - Math.SQRT1_2) < 1e-15);
 });
 
@@ -72,10 +74,12 @@ test('旁路：缺省、全零与非有限参数返回原对象，不复制 PCM'
   const pcm = sine(440, 0.25, SR, 0.1);
   assert.equal(processClip(pcm, SR), pcm);
   assert.equal(processClip(pcm, SR, {}), pcm);
-  assert.equal(processClip(pcm, SR, { gainDb: 0, lowDb: 0, highDb: 0 }), pcm);
-  assert.equal(processClip(pcm, SR, { gainDb: NaN, lowDb: Infinity, highDb: -Infinity }), pcm);
-  assert.equal(processClip(pcm, 0, { gainDb: 6 }), pcm, '采样率非正时旁路');
-  assert.equal(processClip(pcm, NaN, { gainDb: 6 }), pcm, '采样率非有限时旁路');
+  assert.equal(processClip(pcm, SR, { semitones: 0, gainDb: 0, lowDb: 0, highDb: 0 }), pcm);
+  assert.equal(processClip(pcm, SR, { semitones: NaN, gainDb: NaN, lowDb: Infinity, highDb: -Infinity }), pcm);
+  assert.equal(processClip(pcm, 0, { semitones: 3 }), pcm, '采样率非正时旁路');
+  assert.equal(processClip(pcm, NaN, { semitones: 3 }), pcm, '采样率非有限时旁路');
+  assert.equal(pitchShift(pcm, SR, 0), pcm, '零半音返回原对象');
+  assert.equal(pitchShift(pcm, SR, -0), pcm, '负零半音返回原对象');
 });
 
 test('空片段与极短段：长度保持，输出有限', () => {
@@ -219,5 +223,89 @@ test('组合顺序：增益在前、低架在高架前，且与分步调用逐�
     SR,
     { highDb: -6 }
   );
+  assert.equal(maxAbsDiff(combined, stepwise), 0);
+});
+
+// ---------------------------------------------------------------- 变调
+
+/** 过零率估频：只取中段，避开 WSOLA 首尾边缘。 */
+function estimateFreq(buf, from, to) {
+  let prev = buf[from];
+  let first = -1;
+  let last = -1;
+  let count = 0;
+  for (let i = from + 1; i < to; i++) {
+    if (prev <= 0 && buf[i] > 0) {
+      if (first < 0) first = i;
+      last = i;
+      count++;
+    }
+    prev = buf[i];
+  }
+  if (count < 2) return 0;
+  return ((count - 1) * SR) / (last - first);
+}
+
+test('变调：±12 半音内音高准确，时长与幅度保持', () => {
+  const dur = 1;
+  const pcm = sine(440, 0.5, SR, dur);
+  const before = Float32Array.from(pcm);
+  // 中段 0.4–0.9s，避开首尾各约 0.1s 的 WSOLA 边缘
+  const from = Math.round(0.4 * SR);
+  const to = Math.round(0.9 * SR);
+  const baseRms = rms(pcm, from);
+  for (const semi of [-12, -7, -5, -2, 2, 5, 7, 12]) {
+    const expected = 440 * Math.pow(2, semi / 12);
+    const out = pitchShift(pcm, SR, semi);
+    assert.notEqual(out, pcm, `${semi} 半音应返回新数组`);
+    assert.equal(out.length, pcm.length, `${semi} 半音时长必须不变`);
+    assert.deepEqual(Array.from(pcm), Array.from(before), `${semi} 半音不修改输入`);
+    const measured = estimateFreq(out, from, to);
+    assert.ok(Math.abs(measured - expected) / expected < 0.005,
+      `${semi} 半音：期望 ${expected.toFixed(2)} Hz，实测 ${measured.toFixed(2)} Hz`);
+    const outRms = rms(out, from);
+    assert.ok(Math.abs(outRms / baseRms - 1) < 0.05,
+      `${semi} 半音幅度漂移 ${(outRms / baseRms).toFixed(4)}`);
+    for (let i = 0; i < out.length; i++) assert.ok(Number.isFinite(out[i]), `${semi} 半音样本 ${i} 非有限`);
+  }
+});
+
+test('变调：半音取整并夹取到 ±12', () => {
+  const pcm = sine(440, 0.5, SR, 0.6);
+  const pos = pitchShift(pcm, SR, 100);
+  const pos12 = pitchShift(pcm, SR, 12);
+  assert.deepEqual(Array.from(pos), Array.from(pos12), '超上界等同 +12');
+  const neg = pitchShift(pcm, SR, -100);
+  const neg12 = pitchShift(pcm, SR, -12);
+  assert.deepEqual(Array.from(neg), Array.from(neg12), '超下界等同 −12');
+  const frac = pitchShift(pcm, SR, 2.4);
+  const exact = pitchShift(pcm, SR, 2);
+  assert.deepEqual(Array.from(frac), Array.from(exact), '2.4 半音按 2 处理');
+  const nan = pitchShift(pcm, SR, NaN);
+  assert.equal(nan, pcm, '非有限半音按旁路');
+});
+
+test('变调：短于两个 WSOLA 帧的片段旁路', () => {
+  const short = sine(440, 0.5, SR, 0.02); // 960 样本 < 2048
+  assert.equal(pitchShift(short, SR, 5), short);
+  const below = sine(440, 0.5, SR, 2047 / SR);
+  assert.equal(pitchShift(below, SR, 5), below, '2047 样本仍旁路');
+  const exact = sine(440, 0.5, SR, 2048 / SR);
+  assert.notEqual(pitchShift(exact, SR, 5), exact, '2048 样本开始生效');
+});
+
+test('变调：Float64Array 输入保持 Float64Array', () => {
+  const n = 4096;
+  const pcm = new Float64Array(n);
+  for (let i = 0; i < n; i++) pcm[i] = 0.5 * Math.sin((2 * Math.PI * 440 * i) / SR);
+  const out = pitchShift(pcm, SR, 3);
+  assert.ok(out instanceof Float64Array);
+  assert.equal(out.length, n);
+});
+
+test('变调与增益组合：先变调后增益，与分步调用逐样本一致', () => {
+  const pcm = sine(440, 0.25, SR, 0.5);
+  const combined = processClip(pcm, SR, { semitones: 5, gainDb: -3 });
+  const stepwise = processClip(pitchShift(pcm, SR, 5), SR, { gainDb: -3 });
   assert.equal(maxAbsDiff(combined, stepwise), 0);
 });

@@ -221,6 +221,7 @@
     const toS = (t) => Math.round(t * sampleRate);
     // 片段 DSP 与接缝：缺省全为 0 / 未指定（跟随全局交叉淡化）
     const dsp = {
+      semitones: Number(item.semitones) || 0,
       gainDb: Number(item.gainDb) || 0,
       lowDb: Number(item.lowDb) || 0,
       highDb: Number(item.highDb) || 0,
@@ -240,6 +241,7 @@
         fadeInCurve: item.fadeInCurve,
         fadeOutCurve: item.fadeOutCurve,
         silent: true,
+        semitones: dsp.semitones,
         gainDb: dsp.gainDb,
         lowDb: dsp.lowDb,
         highDb: dsp.highDb,
@@ -255,6 +257,7 @@
       fadeOut: Math.round((item.fadeOutMs / 1000) * sampleRate),
       fadeInCurve: item.fadeInCurve,
       fadeOutCurve: item.fadeOutCurve,
+      semitones: dsp.semitones,
       gainDb: dsp.gainDb,
       lowDb: dsp.lowDb,
       highDb: dsp.highDb,

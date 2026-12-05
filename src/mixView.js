@@ -45,6 +45,8 @@ const MIN_SEG_PX = 6;
   const GAIN_DB_MAX = 24;
   const EQ_DB_MIN = -12;
   const EQ_DB_MAX = 12;
+  const SEMITONE_MIN = -12;
+  const SEMITONE_MAX = 12;
   const STEP_MS = 10;
   const STEP_MS_BIG = 100;
   const STEP_MS_PAGE = 1000;
@@ -53,6 +55,7 @@ const MIN_SEG_PX = 6;
     gainDb: { min: GAIN_DB_MIN, max: GAIN_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.gain' },
     lowDb: { min: EQ_DB_MIN, max: EQ_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.low' },
     highDb: { min: EQ_DB_MIN, max: EQ_DB_MAX, step: 0.1, kind: 'db', labelKey: 'mix.high' },
+    semitones: { min: SEMITONE_MIN, max: SEMITONE_MAX, step: 1, kind: 'st', labelKey: 'mix.pitch' },
     fadeInMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeIn' },
     fadeOutMs: { min: 0, max: FADE_MAX_MS, step: STEP_MS, kind: 'ms', labelKey: 'mix.fadeOut' },
     joinInMs: { min: 0, max: 0, step: STEP_MS, kind: 'ms', labelKey: 'mix.joinIn' },
@@ -310,6 +313,7 @@ const MIN_SEG_PX = 6;
     if (!Number.isFinite(v)) return null;
     const lim = limits || { min: spec.min, max: spec.max };
     const clamped = clamp(v, lim.min, lim.max);
+    if (spec.kind === 'st') return Math.round(clamped);
     return spec.kind === 'ms' ? Math.round(clamped) : trimDb(clamped);
   }
 
@@ -337,6 +341,7 @@ const MIN_SEG_PX = 6;
         gainDb: clampField('gainDb', num('gainDb'), limitsFor('gainDb', i, layout, sampleRate)),
         lowDb: clampField('lowDb', num('lowDb'), limitsFor('lowDb', i, layout, sampleRate)),
         highDb: clampField('highDb', num('highDb'), limitsFor('highDb', i, layout, sampleRate)),
+        semitones: clampField('semitones', num('semitones'), limitsFor('semitones', i, layout, sampleRate)),
         fadeInMs: clampField('fadeInMs', num('fadeInMs'), limitsFor('fadeInMs', i, layout, sampleRate)),
         fadeOutMs: clampField('fadeOutMs', num('fadeOutMs'), limitsFor('fadeOutMs', i, layout, sampleRate)),
         joinInMs: null,
@@ -623,6 +628,7 @@ const MIN_SEG_PX = 6;
     buildField('gainDb', 'dB');
     buildField('lowDb', 'dB');
     buildField('highDb', 'dB');
+    buildField('semitones', T('mix.stUnit'));
     buildField('fadeInMs', msUnit);
     buildField('fadeOutMs', msUnit);
     buildField('joinInMs', msUnit);
@@ -738,7 +744,8 @@ const MIN_SEG_PX = 6;
     }
 
     function displayFieldValue(field, value) {
-      return FIELDS[field] && FIELDS[field].kind === 'ms' ? String(Math.round(value)) : formatDb(value);
+      const kind = FIELDS[field] && FIELDS[field].kind;
+      return kind === 'db' ? formatDb(value) : String(Math.round(value));
     }
 
     function paintHandle(index, field, value) {
@@ -993,7 +1000,7 @@ const MIN_SEG_PX = 6;
       durEl.textContent = T('mix.seconds', { sec: ((span.len / sampleRate)).toFixed(1) });
       neighborsEl.textContent = neighborsText(selectedIndex);
 
-      for (const field of ['gainDb', 'lowDb', 'highDb', 'fadeInMs', 'fadeOutMs', 'joinInMs', 'joinOutMs']) {
+      for (const field of ['gainDb', 'lowDb', 'highDb', 'semitones', 'fadeInMs', 'fadeOutMs', 'joinInMs', 'joinOutMs']) {
         const ref = fieldRefs[field];
         const limits = limitsFor(field, selectedIndex, layout, sampleRate);
         ref.input.min = String(limits.min);
@@ -1037,7 +1044,8 @@ const MIN_SEG_PX = 6;
           modeSel.disabled = absent;
           modeSel.value = (items[selectedIndex] && items[selectedIndex].joinMode) || 'auto';
         } else if (ref.unit) {
-          ref.unit.textContent = FIELDS[field].kind === 'db' ? 'dB' : msUnit;
+          ref.unit.textContent = FIELDS[field].kind === 'db' ? 'dB'
+            : (FIELDS[field].kind === 'st' ? T('mix.stUnit') : msUnit);
         }
         if (joinField && ref.follow) ref.follow.hidden = absent || item[field] == null;
       }

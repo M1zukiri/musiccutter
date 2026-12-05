@@ -441,6 +441,7 @@
         gainDb: Number(it.gainDb) || 0,
         lowDb: Number(it.lowDb) || 0,
         highDb: Number(it.highDb) || 0,
+        semitones: Number(it.semitones) || 0,
         fadeInMs: Number(it.fadeInMs) || 0,
         fadeOutMs: Number(it.fadeOutMs) || 0,
         joinInMs: it.joinInMs == null ? null : Number(it.joinInMs),
@@ -538,6 +539,9 @@
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'highDb')) {
       item.highDb = Math.max(-12, Math.min(12, Number(patch.highDb) || 0));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'semitones')) {
+      item.semitones = Math.max(-12, Math.min(12, Math.round(Number(patch.semitones) || 0)));
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'fadeInMs')) {
       item.fadeInMs = Math.max(0, Math.min(5000, Math.round(Number(patch.fadeInMs) || 0)));
@@ -1010,6 +1014,7 @@
         gainDb: Number(it.gainDb) || 0,
         lowDb: Number(it.lowDb) || 0,
         highDb: Number(it.highDb) || 0,
+        semitones: Number(it.semitones) || 0,
         joinInMs: it.joinInMs == null ? null : it.joinInMs,
     joinOutMs: it.joinOutMs == null ? null : it.joinOutMs,
         joinMode: it.joinMode || undefined,
@@ -1063,6 +1068,7 @@
         gainDb: num0(rec.gainDb),
         lowDb: num0(rec.lowDb),
         highDb: num0(rec.highDb),
+        semitones: num0(rec.semitones),
         joinInMs: num0OrNull(rec.joinInMs != null ? rec.joinInMs : rec.joinMs),
         joinOutMs: num0OrNull(rec.joinOutMs),
         fadeInCurve: normalizeCurveInput(rec.fadeInCurve),

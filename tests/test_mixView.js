@@ -313,8 +313,11 @@ test('create：渲染段、检查器与手柄，首段无接缝控件', () => {
   assert.strictEqual(inputOf(doc, 'gainDb').value, '0');
   assert.strictEqual(inputOf(doc, 'lowDb').max, '12');
   assert.strictEqual(inputOf(doc, 'gainDb').max, '24');
+  assert.strictEqual(inputOf(doc, 'semitones').value, '0');
+  assert.strictEqual(inputOf(doc, 'semitones').min, '-12');
+  assert.strictEqual(inputOf(doc, 'semitones').max, '12');
   assert.ok(inputOf(doc, 'joinInMs').disabled, '首段淡入接缝输入禁用');
-  assert.strictEqual(doc.querySelectorAll('.mv-field').length, 8); // 7 个数值字段 + 接缝策略
+  assert.strictEqual(doc.querySelectorAll('.mv-field').length, 9); // 8 个数值字段 + 接缝策略
   assert.strictEqual(doc.querySelectorAll('.mv-mode-sel').length, 1);
   // 淡入、淡出、接缝三个时长字段都能切换毫秒 / 格 / 小节（dB 字段没有单位下拉）
   assert.strictEqual(doc.querySelectorAll('.mv-unit-sel').length - doc.querySelectorAll('.mv-mode-sel').length, 4);
